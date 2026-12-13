@@ -44,6 +44,8 @@
         // 专用搜索 API Key (Tavily / DeepSeek Search / Serper)
         searchApiKey: '',
 
+        // 是否在 Tavily/DeepSeek/Serper 返回结果后，用轻量 AI 过滤无关结果并提炼为纯净中文（防把阿克塞尔搜成阿克苏）
+        distillSearchResults: true,
         // 严格 Token 预算控制
         maxInjectChars: 600,
         includeCharHint: true,
@@ -469,6 +471,8 @@
         return stripUrlsAndCitations(raw, cap);
     }
 
+    const NO_INFO_RESULT_RE = /(?:there is no specific mention|no relevant information|does not mention|cannot find any information|没有具体提及|未找到相关|没有找到相关|暂无相关资料)/i;
+
     async function searchViaTavily(query, settings, fetchImpl = fetch) {
         const key = String(settings.searchApiKey || '').trim();
         if (!key) throw new Error('请先填写 Tavily API Key');
@@ -477,23 +481,23 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 api_key: key,
-                query: String(query || '').slice(0, 200),
+                query: String(query || '').slice(0, 120),
                 search_depth: 'basic',
-                include_answer: true,
+                include_answer: false,
                 max_results: 3,
             }),
         });
         if (!resp.ok) throw new Error(`Tavily 请求失败 (HTTP ${resp.status})`);
         const data = await resp.json();
         const parts = [];
-        if (data?.answer) parts.push(String(data.answer));
         if (Array.isArray(data?.results)) {
             for (const r of data.results.slice(0, 3)) {
+                const title = String(r?.title || '').trim();
                 const snippet = String(r?.content || '').trim();
-                if (snippet) parts.push(snippet);
+                if (snippet) parts.push(title ? `${title}：${snippet}` : snippet);
             }
         }
-        return stripUrlsAndCitations(parts.join('\n'), settings.maxInjectChars);
+        return stripUrlsAndCitations(parts.join('\n'), Math.max(900, settings.maxInjectChars));
     }
 
     async function searchViaDeepSeek(query, settings, fetchImpl = fetch) {
@@ -567,10 +571,13 @@
 
         const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
         const sysPrompt = [
-            '你是极简联网检索判定器。判断用户发言中是否包含需要外部查证的现实知识、专有名词、作品设定、历史地理、武器装备或冷门梗。',
-            '严格只输出一行纯文本：',
-            '- 普通日常对话、情绪互动、通用常识、或无需查证：只输出 SKIP',
-            '- 需要查证：只输出 1 个最精准的中文搜索词（不超过20字），严禁解释和多余标点。',
+            '你是角色扮演（RP）聊天的极简联网判定器。绝大多数 RP 剧情指令都不需要联网，请严格克制触发！',
+            '必须输出 SKIP 的情况：',
+            '1) 纯剧情动作、行动指令、时间推进、日常对话、情绪互动（如“下令休息”“推时间到次日”“带队去开庭”）；',
+            '2) 只是提及当前作品/架空世界里本来就存在的地名、人名或常规情节；',
+            '3) 通用常识，无需查证。',
+            '仅在用户明显需要核查【现实世界专业知识/历史/地理/武器/科学/法条】或【冷门具体设定/外部百科名词】时，才输出 1 个最简短精准的名词关键词（≤15字，严禁照抄整句动作或时间）。',
+            '严格只输出一行纯文本：SKIP 或 1 个关键词，禁止任何解释。',
         ].join('\n');
 
         const userParts = [];
@@ -613,6 +620,54 @@
         } catch (e) {
             console.warn('[ST KB Research] 轻量 AI 判定失败，本次跳过:', e);
             return { needSearch: false, query: '', skippedReason: '判定请求异常' };
+        }
+    }
+
+    async function distillRawSearchResult(query, rawResult, charHint, settings, fetchImpl = fetch) {
+        const cleaned = stripUrlsAndCitations(rawResult, settings.maxInjectChars);
+        if (!cleaned || NO_INFO_RESULT_RE.test(cleaned)) return '';
+        if (!settings.distillSearchResults || settings.searchProvider === 'llm') return cleaned;
+
+        const base = normalizeBaseUrl(settings.judgeBaseUrl || settings.llmBaseUrl);
+        const key = String(settings.judgeApiKey || settings.llmApiKey || '').trim();
+        const model = String(settings.judgeModel || settings.llmModel || '').trim();
+        if (!base || !model) return cleaned;
+
+        const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+        const cap = Math.max(200, Number(settings.maxInjectChars) || 600);
+        const sysPrompt = [
+            '你是搜索结果过滤器。判断下方搜索摘要是否真的与用户的查询目标高度相关：',
+            '- 若结果是张冠李戴、风马牛不相及（如把架空地名搜成现实同名新闻）或未查到有效信息，只输出 NONE；',
+            `- 若确实相关，提炼为 ${Math.min(cap, 450)} 字以内的纯净中文事实要点，严禁包含任何网址、域名、引用编号或英文废话。`,
+        ].join('\n');
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (key) headers.Authorization = `Bearer ${key}`;
+
+        try {
+            const resp = await fetchImpl(endpoint, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                    model,
+                    messages: [
+                        { role: 'system', content: sysPrompt },
+                        { role: 'user', content: `背景：${charHint || '无'}\n查询目标：${query}\n搜索原始摘要：\n${rawResult.slice(0, 1500)}` },
+                    ],
+                    max_tokens: Math.max(300, Math.round(cap * 1.2)),
+                    temperature: 0.1,
+                    stream: false,
+                }),
+            });
+            if (!resp.ok) return cleaned;
+            const data = await resp.json();
+            const out = String(data?.choices?.[0]?.message?.content || '')
+                .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+                .trim();
+            if (!out || /^NONE\b/i.test(out)) return '';
+            return stripUrlsAndCitations(out, cap);
+        } catch {
+            return cleaned;
         }
     }
 
@@ -692,8 +747,14 @@
 
         if (!allowWeb) return null;
 
-        const webText = await runWebSearch(finalQuery, s.includeCharHint ? charHint : '', s, fetchImpl);
-        if (!webText) return null;
+        const rawWebText = await runWebSearch(finalQuery, s.includeCharHint ? charHint : '', s, fetchImpl);
+        if (!rawWebText) return null;
+
+        const webText = await distillRawSearchResult(finalQuery, rawWebText, s.includeCharHint ? charHint : '', s, fetchImpl);
+        if (!webText) {
+            runtime.stats.lastInfo = `搜索结果与「${finalQuery.slice(0, 20)}」无关，已自动丢弃（不注入不入库）`;
+            return null;
+        }
 
         runtime.stats.webSearches++;
         runtime.stats.lastInfo = `联网「${finalQuery.slice(0, 24)}」（${webText.length} 字）并已沉淀`;
@@ -944,6 +1005,7 @@
                     </div>
                     <div id="st-kbr-api-opts">
                         <label class="st-kbr-field"><span>搜索服务 API Key（Tavily / DeepSeek / Serper）</span><input id="st-kbr-search-key" class="text_pole" type="password"></label>
+                        <label class="st-kbr-check"><input id="st-kbr-distill" type="checkbox"><span>用轻量判定模型过滤无关搜索结果并提炼为中文（防止张冠李戴污染知识库）</span></label>
                     </div>
 
                     <div id="st-kbr-stats-box" class="st-kbr-box"></div>
@@ -998,6 +1060,7 @@
         bindCheck('st-kbr-auto-search', 'autoSearch', toggleAutoPolicyRow);
         bindCheck('st-kbr-show-btn', 'showChatToggle', mountChatToggleBtn);
         bindCheck('st-kbr-autosave', 'autoSaveToKb');
+        bindCheck('st-kbr-distill', 'distillSearchResults');
         bindCheck('st-kbr-hs-proxy', 'hindsightUseServerProxy');
         bindInput('st-kbr-auto-policy', 'autoSearchPolicy', null, toggleAutoPolicyRow);
         bindInput('st-kbr-judge-url', 'judgeBaseUrl', (v) => v.trim());
