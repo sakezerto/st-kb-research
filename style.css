@@ -98,3 +98,24 @@
     opacity: 1;
     color: #5bc0de;
 }
+
+.st-kbr-settings .st-kbr-debug-pre {
+    margin: 4px 0 8px 0;
+    padding: 6px 8px;
+    max-height: 180px;
+    overflow: auto;
+    border-radius: 5px;
+    background: rgba(0, 0, 0, 0.25);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.82em;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.st-kbr-settings .st-kbr-debug-label {
+    font-size: 0.84em;
+    font-weight: 600;
+    margin-top: 6px;
+    opacity: 0.9;
+}
+
