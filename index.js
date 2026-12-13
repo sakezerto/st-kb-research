@@ -8,11 +8,12 @@
 
     const DEFAULT_SETTINGS = {
         enabled: true,
-        // 触发策略:
-        // 'kb_auto_web_manual' (默认最省钱): 每轮 0 token 自动查知识库；联网仅在点亮 🔍 或输入「查：/搜：」时触发
-        // 'manual_only': 仅点亮 🔍 或输入「查：/搜：」时才查库+联网
-        // 'auto_smart': 知识库自动查；未命中且本地规则判定需要查资料时自动联网
-        triggerMode: 'kb_auto_web_manual',
+        // 独立自动搜索总开关（默认关 = 仅查知识库，点 🔍 或「查：」才联网）
+        autoSearch: false,
+        // 自动搜索开启后的策略: 'smart' (仅似疑问/查设定时自动联网，省 token) | 'always' (知识库未命中即自动联网)
+        autoSearchPolicy: 'smart',
+        // 是否每轮自动查知识库（0 主模型 token）
+        autoQueryKb: true,
         showChatToggle: true,
 
         // 知识库后端: 'local' | 'hindsight_first'
@@ -280,8 +281,16 @@
         return String(url || '').trim().replace(/\/+$/, '');
     }
 
+    function normalizeHindsightUrl(url) {
+        let base = normalizeBaseUrl(url);
+        if (!base) return '';
+        // 兼容直接粘贴官方首页/控制台地址，自动归一化为 Cloud API 域名
+        base = base.replace(/^https?:\/\/(?:ui\.)?hindsight\.vectorize\.io\b/i, 'https://api.hindsight.vectorize.io');
+        return base;
+    }
+
     async function queryHindsight(query, settings, fetchImpl = fetch) {
-        const base = normalizeBaseUrl(settings.hindsightUrl);
+        const base = normalizeHindsightUrl(settings.hindsightUrl);
         if (!base) return null;
         const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
         const endpoint = `${base}/v1/default/banks/${bankId}/memories/recall`;
@@ -316,33 +325,62 @@
     }
 
     async function retainToHindsight(topic, summary, settings, fetchImpl = fetch) {
-        const base = normalizeBaseUrl(settings.hindsightUrl);
+        const base = normalizeHindsightUrl(settings.hindsightUrl);
         if (!base || !summary) return false;
         const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
-        const endpoint = `${base}/v1/default/banks/${bankId}/memories`;
-
         const headers = { 'Content-Type': 'application/json' };
         if (settings.hindsightApiKey) {
             headers.Authorization = `Bearer ${settings.hindsightApiKey.trim()}`;
         }
+        const payload = JSON.stringify({
+            items: [
+                {
+                    content: `【${topic}】\n${summary}`,
+                    context: 'st_kb_research',
+                },
+            ],
+        });
 
+        // 兼容自部署 (/memories) 与 Hindsight Cloud (/memories/retain)
+        const endpoints = [
+            `${base}/v1/default/banks/${bankId}/memories`,
+            `${base}/v1/default/banks/${bankId}/memories/retain`,
+        ];
+        for (const endpoint of endpoints) {
+            try {
+                const resp = await fetchImpl(endpoint, { method: 'POST', headers, body: payload });
+                if (resp.ok) return true;
+                if (resp.status !== 404 && resp.status !== 405) return false;
+            } catch (e) {
+                console.warn('[ST KB Research] Hindsight retain 失败:', e);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    async function testHindsightConnection(settings, fetchImpl = fetch) {
+        const base = normalizeHindsightUrl(settings.hindsightUrl);
+        if (!base) return { ok: false, message: '请先填写 Hindsight 地址（Cloud 填 https://api.hindsight.vectorize.io）' };
+        const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
+        const endpoint = `${base}/v1/default/banks/${bankId}/memories/recall`;
+        const headers = { 'Content-Type': 'application/json' };
+        if (settings.hindsightApiKey) {
+            headers.Authorization = `Bearer ${settings.hindsightApiKey.trim()}`;
+        }
         try {
             const resp = await fetchImpl(endpoint, {
                 method: 'POST',
                 headers,
-                body: JSON.stringify({
-                    items: [
-                        {
-                            content: `【${topic}】\n${summary}`,
-                            context: 'st_kb_research',
-                        },
-                    ],
-                }),
+                body: JSON.stringify({ query: 'ping', budget: 'low', max_tokens: 64 }),
             });
-            return resp.ok;
+            if (resp.ok) return { ok: true, message: `连接成功 (${base})` };
+            if (resp.status === 401 || resp.status === 403) {
+                return { ok: false, message: `鉴权失败 (HTTP ${resp.status})，请检查 hsk_ 开头的 API Key` };
+            }
+            return { ok: false, message: `服务返回 HTTP ${resp.status}` };
         } catch (e) {
-            console.warn('[ST KB Research] Hindsight retain 失败:', e);
-            return false;
+            return { ok: false, message: `请求失败（可能是跨域 CORS 拦截或地址不可达）：${e?.message || e}` };
         }
     }
 
@@ -510,7 +548,8 @@
         if (!query || explicitNo) return null;
 
         const wantWeb = armed || explicitWeb;
-        if (s.triggerMode === 'manual_only' && !wantWeb) {
+        const canQueryKb = s.autoQueryKb !== false || wantWeb || s.autoSearch;
+        if (!canQueryKb) {
             return null;
         }
 
@@ -534,7 +573,10 @@
         }
 
         // 第 2 步：知识库未命中，决定是否联网
-        const allowWeb = wantWeb || (s.triggerMode === 'auto_smart' && SMART_NEED_SEARCH_RE.test(query));
+        const autoTriggered = Boolean(s.autoSearch) && (
+            s.autoSearchPolicy === 'always' || SMART_NEED_SEARCH_RE.test(query)
+        );
+        const allowWeb = wantWeb || autoTriggered;
         if (!allowWeb) return null;
 
         const webText = await runWebSearch(query, s.includeCharHint ? charHint : '', s, fetchImpl);
@@ -724,16 +766,16 @@
                 </div>
                 <div class="inline-drawer-content">
                     <label class="st-kbr-check"><input id="st-kbr-enabled" type="checkbox"><span>启用插件</span></label>
-                    <label class="st-kbr-check"><input id="st-kbr-show-btn" type="checkbox"><span>在输入框旁显示 🔍「本轮查资料」快捷按钮</span></label>
-
-                    <div class="st-kbr-row">
-                        <span>触发策略</span>
-                        <select id="st-kbr-trigger" class="text_pole">
-                            <option value="kb_auto_web_manual">知识库自动查，联网手动点 🔍 或「查：」（最省钱）</option>
-                            <option value="manual_only">纯手动（点 🔍 或「查：」才查库+联网）</option>
-                            <option value="auto_smart">智能自动（知识库未命中且似疑问才联网）</option>
+                    <label class="st-kbr-check"><input id="st-kbr-auto-kb" type="checkbox"><span>每轮自动查知识库（0 联网费用，命中直接注入）</span></label>
+                    <label class="st-kbr-check"><input id="st-kbr-auto-search" type="checkbox"><span>开启自动联网搜索（知识库未命中时自动联网，无需每次点 🔍）</span></label>
+                    <div id="st-kbr-auto-policy-row" class="st-kbr-row">
+                        <span>自动搜索时机</span>
+                        <select id="st-kbr-auto-policy" class="text_pole">
+                            <option value="smart">智能省流（仅似疑问/查设定时自动联网）</option>
+                            <option value="always">知识库未命中时每轮都自动联网</option>
                         </select>
                     </div>
+                    <label class="st-kbr-check"><input id="st-kbr-show-btn" type="checkbox"><span>在输入框旁显示 🔍「本轮查资料」快捷按钮（点亮可强制本轮联网）</span></label>
                     <div class="st-kbr-row">
                         <span>单次注入上限（字）</span>
                         <input id="st-kbr-max-chars" class="text_pole" type="number" min="150" max="2000" step="100" style="width:95px">
@@ -748,9 +790,12 @@
                             <option value="local">仅使用插件内置本地知识库</option>
                         </select>
                     </div>
-                    <label class="st-kbr-field"><span>Hindsight 地址（可选，如 http://127.0.0.1:8888）</span><input id="st-kbr-hs-url" class="text_pole" type="text" placeholder="留空则使用本地知识库"></label>
+                    <label class="st-kbr-field"><span>Hindsight 地址（Cloud 填 https://api.hindsight.vectorize.io）</span><input id="st-kbr-hs-url" class="text_pole" type="text" placeholder="https://api.hindsight.vectorize.io 或留空用本地库"></label>
                     <label class="st-kbr-field"><span>Hindsight Bank ID</span><input id="st-kbr-hs-bank" class="text_pole" type="text"></label>
-                    <label class="st-kbr-field"><span>Hindsight API Key（如启用了鉴权）</span><input id="st-kbr-hs-key" class="text_pole" type="password"></label>
+                    <label class="st-kbr-field"><span>Hindsight API Key（Cloud 填 hsk_ 开头密钥）</span><input id="st-kbr-hs-key" class="text_pole" type="password"></label>
+                    <div class="st-kbr-actions">
+                        <button id="st-kbr-hs-test" type="button" class="menu_button">测试 Hindsight 连接</button>
+                    </div>
                     <label class="st-kbr-check"><input id="st-kbr-autosave" type="checkbox"><span>联网搜到新资料后自动沉淀进知识库</span></label>
 
                     <div class="st-kbr-section">联网搜索源（知识库未命中时才调用）</div>
@@ -813,10 +858,17 @@
             if (apiBox) apiBox.style.display = isLlm ? 'none' : '';
         };
 
+        const toggleAutoPolicyRow = () => {
+            const row = document.getElementById('st-kbr-auto-policy-row');
+            if (row) row.style.display = s.autoSearch ? '' : 'none';
+        };
+
         bindCheck('st-kbr-enabled', 'enabled');
+        bindCheck('st-kbr-auto-kb', 'autoQueryKb');
+        bindCheck('st-kbr-auto-search', 'autoSearch', toggleAutoPolicyRow);
         bindCheck('st-kbr-show-btn', 'showChatToggle', mountChatToggleBtn);
         bindCheck('st-kbr-autosave', 'autoSaveToKb');
-        bindInput('st-kbr-trigger', 'triggerMode');
+        bindInput('st-kbr-auto-policy', 'autoSearchPolicy');
         bindInput('st-kbr-max-chars', 'maxInjectChars', (v) => Math.max(150, Math.min(2000, Number(v) || 600)));
         bindInput('st-kbr-kb-backend', 'kbBackend');
         bindInput('st-kbr-hs-url', 'hindsightUrl', (v) => v.trim());
@@ -830,7 +882,23 @@
         bindInput('st-kbr-search-key', 'searchApiKey', (v) => v.trim());
 
         toggleProviderBox();
+        toggleAutoPolicyRow();
         refreshStatusUI();
+
+        const hsTestBtn = document.getElementById('st-kbr-hs-test');
+        if (hsTestBtn) {
+            hsTestBtn.addEventListener('click', async () => {
+                hsTestBtn.disabled = true;
+                hsTestBtn.textContent = '测试中...';
+                try {
+                    const res = await testHindsightConnection(s);
+                    notify(res.ok ? 'success' : 'error', res.message);
+                } finally {
+                    hsTestBtn.disabled = false;
+                    hsTestBtn.textContent = '测试 Hindsight 连接';
+                }
+            });
+        }
 
         const addBtn = document.getElementById('st-kbr-add-btn');
         if (addBtn) {
@@ -901,8 +969,10 @@
         queryLocalKb,
         loadLocalKb,
         saveLocalKb,
+        normalizeHindsightUrl,
         queryHindsight,
         retainToHindsight,
+        testHindsightConnection,
         extractQueryFromUserMessage,
         resolveResearchForMessage,
         buildHiddenInjectionBlock,
