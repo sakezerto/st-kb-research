@@ -1,0 +1,100 @@
+.st-kbr-settings .st-kbr-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 6px 0;
+}
+
+.st-kbr-settings .st-kbr-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin: 6px 0;
+}
+
+.st-kbr-settings .st-kbr-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 6px 0;
+    cursor: pointer;
+}
+
+.st-kbr-settings .st-kbr-check input[type="checkbox"] {
+    margin-top: 3px;
+    flex-shrink: 0;
+}
+
+.st-kbr-settings .st-kbr-hint {
+    font-size: 0.85em;
+    opacity: 0.78;
+    margin: 2px 0 8px 0;
+    line-height: 1.45;
+}
+
+.st-kbr-settings .st-kbr-section {
+    margin: 10px 0 6px 0;
+    padding-top: 8px;
+    border-top: 1px solid rgba(127, 127, 127, 0.22);
+    font-weight: 600;
+    font-size: 0.92em;
+}
+
+.st-kbr-settings .st-kbr-box {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(127, 127, 127, 0.12);
+    font-size: 0.86em;
+    line-height: 1.5;
+}
+
+.st-kbr-settings .st-kbr-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.st-kbr-settings .st-kbr-kb-list {
+    max-height: 220px;
+    overflow-y: auto;
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.st-kbr-settings .st-kbr-kb-item {
+    padding: 6px 8px;
+    border-radius: 5px;
+    background: rgba(127, 127, 127, 0.1);
+    font-size: 0.85em;
+}
+
+.st-kbr-settings .st-kbr-kb-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+}
+
+.st-kbr-settings .st-kbr-kb-body {
+    opacity: 0.85;
+    margin-top: 3px;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.st-kbr-chat-btn {
+    cursor: pointer;
+    opacity: 0.65;
+    transition: opacity 0.15s ease, color 0.15s ease;
+}
+
+.st-kbr-chat-btn.is-armed {
+    opacity: 1;
+    color: #5bc0de;
+}

@@ -1,0 +1,918 @@
+/* global SillyTavern, toastr */
+(function () {
+    'use strict';
+
+    const MODULE_NAME = 'st_kb_research';
+    const EXT_PROMPT_KEY = 'st_kb_research_context';
+    const LOCAL_KB_STORAGE_KEY = 'st_kb_research_local_kb_v1';
+
+    const DEFAULT_SETTINGS = {
+        enabled: true,
+        // 触发策略:
+        // 'kb_auto_web_manual' (默认最省钱): 每轮 0 token 自动查知识库；联网仅在点亮 🔍 或输入「查：/搜：」时触发
+        // 'manual_only': 仅点亮 🔍 或输入「查：/搜：」时才查库+联网
+        // 'auto_smart': 知识库自动查；未命中且本地规则判定需要查资料时自动联网
+        triggerMode: 'kb_auto_web_manual',
+        showChatToggle: true,
+
+        // 知识库后端: 'local' | 'hindsight_first'
+        kbBackend: 'hindsight_first',
+        hindsightUrl: '',
+        hindsightBankId: 'st_web_kb',
+        hindsightApiKey: '',
+        autoSaveToKb: true,
+        kbTtlDays: 30,
+
+        // 联网搜索源: 'llm' | 'tavily' | 'deepseek_search' | 'serper'
+        searchProvider: 'llm',
+        // 原生联网模型 (OpenAI 兼容，例如 Gemini 2.5 Flash 联网版 / Perplexity Sonar / :online)
+        llmBaseUrl: '',
+        llmApiKey: '',
+        llmModel: '',
+        llmExtraBody: '', // 可选 JSON，如 {"web_search_options":{}} 或 {"enable_search":true}
+
+        // 专用搜索 API Key (Tavily / DeepSeek Search / Serper)
+        searchApiKey: '',
+
+        // 严格 Token 预算控制
+        maxInjectChars: 600,
+        includeCharHint: true,
+        showToast: true,
+    };
+
+    const runtime = {
+        armedOnce: false, // 输入框旁 🔍 按钮：点亮后仅对下一轮生效
+        lastResult: null, // { query, text, source, ts } 用于 swipe/regenerate 复用
+        stats: {
+            kbHits: 0,
+            webSearches: 0,
+            savedEntries: 0,
+            lastInfo: '尚未触发',
+        },
+    };
+
+    const MANUAL_PREFIX_RE = /^(?:查|搜|查一下|搜一下|查资料|联网|search|lookup)\s*[:：]\s*(.+)$/i;
+    const EXPLICIT_NO_SEARCH_RE = /(?:不要联网|别联网|不联网|不用查|别搜)/;
+    const SMART_NEED_SEARCH_RE = /(?:是什么|是谁|怎么回事|背景设定|原著|剧情|出处|攻略|配方|历史|百科|资料|介绍一下|查一下|搜一下|联网)/;
+
+    function getSTContext() {
+        try {
+            if (typeof SillyTavern !== 'undefined' && typeof SillyTavern.getContext === 'function') {
+                return SillyTavern.getContext();
+            }
+        } catch {
+            // ignore
+        }
+        return null;
+    }
+
+    function getSettings() {
+        const ctx = getSTContext();
+        if (ctx && ctx.extensionSettings) {
+            if (!ctx.extensionSettings[MODULE_NAME]) {
+                ctx.extensionSettings[MODULE_NAME] = { ...DEFAULT_SETTINGS };
+            }
+            const s = ctx.extensionSettings[MODULE_NAME];
+            for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
+                if (typeof s[k] === 'undefined') s[k] = v;
+            }
+            return s;
+        }
+        if (!globalThis.__stKbrFallbackSettings) {
+            globalThis.__stKbrFallbackSettings = { ...DEFAULT_SETTINGS };
+        }
+        return globalThis.__stKbrFallbackSettings;
+    }
+
+    function saveSettings() {
+        const ctx = getSTContext();
+        try {
+            if (ctx && typeof ctx.saveSettingsDebounced === 'function') {
+                ctx.saveSettingsDebounced();
+            }
+        } catch {
+            // ignore
+        }
+    }
+
+    function notify(level, msg, title = 'ST KB Research') {
+        try {
+            if (typeof toastr !== 'undefined' && typeof toastr[level] === 'function') {
+                toastr[level](msg, title, { timeOut: 3500 });
+                return;
+            }
+        } catch {
+            // ignore
+        }
+        if (level === 'error' || level === 'warning') {
+            console.warn(`[ST KB Research] ${msg}`);
+        }
+    }
+
+    // ==================== 1. 彻底清洗 URL 与引用噪音 ====================
+
+    function stripUrlsAndCitations(rawText, maxChars = 600) {
+        let text = String(rawText || '');
+        // 去掉末尾常见的“参考来源/引用/Sources/References”整段
+        text = text.replace(/\n+(?:#{1,4}\s*)?(?:参考(?:资料|来源|链接)|资料来源|来源|引用|Sources?|References?)\s*[:：]?[\s\S]*$/i, '');
+        // Markdown 链接 [文本](url) -> 仅保留文本
+        text = text.replace(/\[([^\]\n]+)\]\(\s*https?:\/\/[^)\s]+\s*\)/gi, '$1');
+        // 尖括号或括号包裹的 URL
+        text = text.replace(/[（(<\[]\s*(?:https?:\/\/|www\.)[^\s）)>\]"']+\s*[）)>\]"]/gi, '');
+        // 裸 URL 与常见域名残留
+        text = text.replace(/https?:\/\/[^\s)）\]>」》"'，。、；！？]+/gi, '');
+        text = text.replace(/\bwww\.[a-z0-9.-]+\.[a-z]{2,}[^\s)）\]>」》"'，。、；！？]*/gi, '');
+        // 数字引用角标 [1] [2,3] 【1】
+        text = text.replace(/\[(?:\d+(?:\s*[,，\-]\s*\d+)*)\]/g, '');
+        text = text.replace(/【\d+】/g, '');
+        // 防止意外触发酒馆宏 {{...}}
+        text = text.replace(/\{\{/g, '｛｛').replace(/\}\}/g, '｝｝');
+        // 清理空括号与多余空行
+        text = text.replace(/[（(]\s*[）)]/g, '');
+        text = text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+
+        const cap = Math.max(120, Number(maxChars) || 600);
+        if (text.length > cap) {
+            text = text.slice(0, cap).replace(/[，、；：,\s]+$/, '') + '…';
+        }
+        return text;
+    }
+
+    // ==================== 2. 轻量关键词提取与本地知识库 ====================
+
+    function tokenizeQuery(text) {
+        const clean = String(text || '')
+            .toLowerCase()
+            .replace(/[^\p{L}\p{N}]+/gu, ' ')
+            .trim();
+        if (!clean) return [];
+        const parts = clean.split(/\s+/).filter((w) => w.length >= 2);
+        const tokens = new Set(parts);
+        // 对较长中文词做 2-gram 切分以提升模糊命中率
+        for (const p of parts) {
+            if (/^[\u4e00-\u9fff]{4,}$/.test(p)) {
+                for (let i = 0; i <= p.length - 2; i++) {
+                    tokens.add(p.slice(i, i + 2));
+                }
+            }
+        }
+        return [...tokens];
+    }
+
+    function loadLocalKb() {
+        try {
+            if (typeof localStorage !== 'undefined') {
+                const raw = localStorage.getItem(LOCAL_KB_STORAGE_KEY);
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (Array.isArray(parsed)) return parsed;
+                }
+            }
+        } catch {
+            // ignore
+        }
+        if (!Array.isArray(globalThis.__stKbrMemoryKb)) {
+            globalThis.__stKbrMemoryKb = [];
+        }
+        return globalThis.__stKbrMemoryKb;
+    }
+
+    function saveLocalKb(entries) {
+        globalThis.__stKbrMemoryKb = entries;
+        try {
+            if (typeof localStorage !== 'undefined') {
+                localStorage.setItem(LOCAL_KB_STORAGE_KEY, JSON.stringify(entries));
+            }
+        } catch {
+            // ignore
+        }
+    }
+
+    function upsertLocalKb(topic, summary, keywords = []) {
+        const cleanTopic = String(topic || '').trim().slice(0, 80);
+        const cleanSummary = String(summary || '').trim();
+        if (!cleanTopic || !cleanSummary) return null;
+
+        const list = loadLocalKb();
+        const now = Date.now();
+        const kwSet = new Set([cleanTopic, ...keywords, ...tokenizeQuery(cleanTopic)].filter((k) => k && k.length >= 2));
+
+        const idx = list.findIndex((item) => item.topic.toLowerCase() === cleanTopic.toLowerCase());
+        const record = {
+            id: idx >= 0 ? list[idx].id : `kb_${now}_${Math.random().toString(36).slice(2, 7)}`,
+            topic: cleanTopic,
+            keywords: [...kwSet].slice(0, 24),
+            summary: cleanSummary,
+            createdAt: idx >= 0 ? list[idx].createdAt : now,
+            updatedAt: now,
+        };
+        if (idx >= 0) {
+            list[idx] = record;
+        } else {
+            list.unshift(record);
+        }
+        // 上限 500 条防止撑爆存储
+        if (list.length > 500) list.length = 500;
+        saveLocalKb(list);
+        runtime.stats.savedEntries++;
+        return record;
+    }
+
+    function queryLocalKb(query, ttlDays = 30, maxChars = 600) {
+        const list = loadLocalKb();
+        if (!list.length) return null;
+        const q = String(query || '').trim().toLowerCase();
+        if (!q) return null;
+
+        const now = Date.now();
+        const ttlMs = (Number(ttlDays) || 0) > 0 ? Number(ttlDays) * 86400000 : Infinity;
+        const qTokens = tokenizeQuery(q);
+
+        const scored = [];
+        for (const item of list) {
+            if (!item || !item.summary) continue;
+            if (now - (item.updatedAt || item.createdAt || 0) > ttlMs) continue;
+
+            const topicLower = String(item.topic || '').toLowerCase();
+            let score = 0;
+
+            if (topicLower && (q.includes(topicLower) || topicLower.includes(q))) {
+                score += 10;
+            }
+            const itemKws = Array.isArray(item.keywords) ? item.keywords.map((k) => String(k).toLowerCase()) : [];
+            for (const kw of itemKws) {
+                if (kw.length >= 2 && q.includes(kw)) {
+                    score += kw.length >= 3 ? 4 : 2;
+                }
+            }
+            if (qTokens.length > 0 && score < 10) {
+                const hay = `${topicLower} ${itemKws.join(' ')}`;
+                let hits = 0;
+                for (const t of qTokens) {
+                    if (hay.includes(t)) hits++;
+                }
+                if (hits >= 2) score += hits * 1.5;
+            }
+
+            if (score >= 4) {
+                scored.push({ item, score });
+            }
+        }
+
+        if (!scored.length) return null;
+        scored.sort((a, b) => b.score - a.score);
+
+        // 最多拼 2 条最相关词条，严格控制在 maxChars 内
+        const picked = [];
+        let acc = '';
+        for (const { item } of scored.slice(0, 2)) {
+            const block = `【${item.topic}】${item.summary}`;
+            if (acc && acc.length + block.length + 2 > maxChars) break;
+            picked.push(block);
+            acc = picked.join('\n');
+        }
+        return acc ? stripUrlsAndCitations(acc, maxChars) : null;
+    }
+
+    // ==================== 3. Hindsight 长期记忆引擎适配 ====================
+
+    function normalizeBaseUrl(url) {
+        return String(url || '').trim().replace(/\/+$/, '');
+    }
+
+    async function queryHindsight(query, settings, fetchImpl = fetch) {
+        const base = normalizeBaseUrl(settings.hindsightUrl);
+        if (!base) return null;
+        const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
+        const endpoint = `${base}/v1/default/banks/${bankId}/memories/recall`;
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (settings.hindsightApiKey) {
+            headers.Authorization = `Bearer ${settings.hindsightApiKey.trim()}`;
+        }
+
+        try {
+            const resp = await fetchImpl(endpoint, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                    query: String(query || '').slice(0, 300),
+                    budget: 'low',
+                    max_tokens: Math.min(800, Number(settings.maxInjectChars) || 600),
+                }),
+            });
+            if (!resp.ok) return null;
+            const data = await resp.json();
+            const items = Array.isArray(data?.results) ? data.results : (Array.isArray(data?.memories) ? data.memories : []);
+            const texts = items
+                .map((it) => String(it?.text || it?.content || it?.fact || '').trim())
+                .filter(Boolean);
+            if (!texts.length) return null;
+            return stripUrlsAndCitations(texts.join('\n'), settings.maxInjectChars);
+        } catch (e) {
+            console.warn('[ST KB Research] Hindsight recall 失败，自动回退本地知识库:', e);
+            return null;
+        }
+    }
+
+    async function retainToHindsight(topic, summary, settings, fetchImpl = fetch) {
+        const base = normalizeBaseUrl(settings.hindsightUrl);
+        if (!base || !summary) return false;
+        const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
+        const endpoint = `${base}/v1/default/banks/${bankId}/memories`;
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (settings.hindsightApiKey) {
+            headers.Authorization = `Bearer ${settings.hindsightApiKey.trim()}`;
+        }
+
+        try {
+            const resp = await fetchImpl(endpoint, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                    items: [
+                        {
+                            content: `【${topic}】\n${summary}`,
+                            context: 'st_kb_research',
+                        },
+                    ],
+                }),
+            });
+            return resp.ok;
+        } catch (e) {
+            console.warn('[ST KB Research] Hindsight retain 失败:', e);
+            return false;
+        }
+    }
+
+    // ==================== 4. 低 Token 联网搜索提供方 ====================
+
+    async function searchViaNativeLlm(query, charHint, settings, fetchImpl = fetch) {
+        const base = normalizeBaseUrl(settings.llmBaseUrl);
+        const key = String(settings.llmApiKey || '').trim();
+        const model = String(settings.llmModel || '').trim();
+        if (!base || !model) {
+            throw new Error('请先在 ST KB Research 设置中填写联网模型的 Base URL 和模型名');
+        }
+
+        const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+        const cap = Math.max(200, Number(settings.maxInjectChars) || 600);
+        const sysPrompt = [
+            '你是极简背景资料研究员。请直接联网核实用户提到的设定、作品、人物、名词或事实，然后输出一段高度凝练的中文要点。',
+            `硬性要求：1) 控制在 ${Math.min(cap, 500)} 字以内；2) 严禁输出任何网址、URL、域名、Markdown链接、引用编号[1]或“参考来源”；3) 只写客观事实与设定，不寒暄、不解释搜索过程。`,
+        ].join('\n');
+
+        const userPrompt = charHint
+            ? `当前话题/作品背景：${charHint}\n需要查证的内容：${query}`
+            : `需要查证的内容：${query}`;
+
+        let extra = {};
+        if (settings.llmExtraBody && settings.llmExtraBody.trim()) {
+            try {
+                extra = JSON.parse(settings.llmExtraBody.trim());
+            } catch {
+                // ignore invalid extra JSON
+            }
+        }
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (key) headers.Authorization = `Bearer ${key}`;
+
+        const resp = await fetchImpl(endpoint, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+                model,
+                messages: [
+                    { role: 'system', content: sysPrompt },
+                    { role: 'user', content: userPrompt },
+                ],
+                max_tokens: Math.min(800, Math.round(cap * 1.4)),
+                temperature: 0.2,
+                stream: false,
+                ...extra,
+            }),
+        });
+
+        if (!resp.ok) {
+            throw new Error(`联网模型请求失败 (HTTP ${resp.status})`);
+        }
+        const data = await resp.json();
+        const raw = data?.choices?.[0]?.message?.content || '';
+        return stripUrlsAndCitations(raw, cap);
+    }
+
+    async function searchViaTavily(query, settings, fetchImpl = fetch) {
+        const key = String(settings.searchApiKey || '').trim();
+        if (!key) throw new Error('请先填写 Tavily API Key');
+        const resp = await fetchImpl('https://api.tavily.com/search', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                api_key: key,
+                query: String(query || '').slice(0, 200),
+                search_depth: 'basic',
+                include_answer: true,
+                max_results: 3,
+            }),
+        });
+        if (!resp.ok) throw new Error(`Tavily 请求失败 (HTTP ${resp.status})`);
+        const data = await resp.json();
+        const parts = [];
+        if (data?.answer) parts.push(String(data.answer));
+        if (Array.isArray(data?.results)) {
+            for (const r of data.results.slice(0, 3)) {
+                const snippet = String(r?.content || '').trim();
+                if (snippet) parts.push(snippet);
+            }
+        }
+        return stripUrlsAndCitations(parts.join('\n'), settings.maxInjectChars);
+    }
+
+    async function searchViaDeepSeek(query, settings, fetchImpl = fetch) {
+        const key = String(settings.searchApiKey || '').trim();
+        if (!key) throw new Error('请先填写 DeepSeek API Key');
+        const resp = await fetchImpl('https://api.deepseek.com/v1/tools/search', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${key}`,
+            },
+            body: JSON.stringify({
+                query: String(query || '').slice(0, 128),
+                count: 3,
+            }),
+        });
+        if (!resp.ok) throw new Error(`DeepSeek Search 请求失败 (HTTP ${resp.status})`);
+        const data = await resp.json();
+        const list = Array.isArray(data?.results) ? data.results : (Array.isArray(data?.data) ? data.data : []);
+        const parts = list.slice(0, 3).map((r) => `${r?.title ? r.title + '：' : ''}${r?.summary || r?.snippet || ''}`.trim()).filter(Boolean);
+        return stripUrlsAndCitations(parts.join('\n'), settings.maxInjectChars);
+    }
+
+    async function searchViaSerper(query, settings, fetchImpl = fetch) {
+        const key = String(settings.searchApiKey || '').trim();
+        if (!key) throw new Error('请先填写 Serper API Key');
+        const resp = await fetchImpl('https://google.serper.dev/search', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-API-KEY': key,
+            },
+            body: JSON.stringify({ q: String(query || '').slice(0, 200), num: 4 }),
+        });
+        if (!resp.ok) throw new Error(`Serper 请求失败 (HTTP ${resp.status})`);
+        const data = await resp.json();
+        const parts = [];
+        if (data?.answerBox?.answer) parts.push(String(data.answerBox.answer));
+        if (data?.knowledgeGraph?.description) parts.push(String(data.knowledgeGraph.description));
+        if (Array.isArray(data?.organic)) {
+            for (const r of data.organic.slice(0, 3)) {
+                if (r?.snippet) parts.push(`${r.title ? r.title + '：' : ''}${r.snippet}`);
+            }
+        }
+        return stripUrlsAndCitations(parts.join('\n'), settings.maxInjectChars);
+    }
+
+    async function runWebSearch(query, charHint, settings, fetchImpl = fetch) {
+        switch (settings.searchProvider) {
+            case 'tavily':
+                return searchViaTavily(query, settings, fetchImpl);
+            case 'deepseek_search':
+                return searchViaDeepSeek(query, settings, fetchImpl);
+            case 'serper':
+                return searchViaSerper(query, settings, fetchImpl);
+            case 'llm':
+            default:
+                return searchViaNativeLlm(query, charHint, settings, fetchImpl);
+        }
+    }
+
+    // ==================== 5. 统一编排：查库优先 → 联网补缺 → 自动沉淀 ====================
+
+    function extractQueryFromUserMessage(userText) {
+        const raw = String(userText || '').trim();
+        if (!raw) return { query: '', explicitWeb: false, explicitNo: false };
+        const explicitNo = EXPLICIT_NO_SEARCH_RE.test(raw);
+        const m = raw.match(MANUAL_PREFIX_RE);
+        if (m) {
+            return { query: m[1].trim(), explicitWeb: !explicitNo, explicitNo };
+        }
+        return { query: raw.slice(0, 180), explicitWeb: false, explicitNo };
+    }
+
+    async function resolveResearchForMessage(userText, { charHint = '', armed = false, settings, fetchImpl = fetch } = {}) {
+        const s = settings || getSettings();
+        if (!s.enabled) return null;
+
+        const { query, explicitWeb, explicitNo } = extractQueryFromUserMessage(userText);
+        if (!query || explicitNo) return null;
+
+        const wantWeb = armed || explicitWeb;
+        if (s.triggerMode === 'manual_only' && !wantWeb) {
+            return null;
+        }
+
+        // 第 1 步：优先查知识库（0 主模型 token，不重复搜）
+        let kbText = null;
+        let kbSource = '';
+
+        if (s.kbBackend === 'hindsight_first' && s.hindsightUrl && s.hindsightUrl.trim()) {
+            kbText = await queryHindsight(query, s, fetchImpl);
+            if (kbText) kbSource = 'Hindsight 知识库';
+        }
+        if (!kbText) {
+            kbText = queryLocalKb(query, s.kbTtlDays, s.maxInjectChars);
+            if (kbText) kbSource = '本地知识库';
+        }
+
+        if (kbText) {
+            runtime.stats.kbHits++;
+            runtime.stats.lastInfo = `命中${kbSource}（${kbText.length} 字 · 0 搜索消耗）`;
+            return { query, text: kbText, source: kbSource };
+        }
+
+        // 第 2 步：知识库未命中，决定是否联网
+        const allowWeb = wantWeb || (s.triggerMode === 'auto_smart' && SMART_NEED_SEARCH_RE.test(query));
+        if (!allowWeb) return null;
+
+        const webText = await runWebSearch(query, s.includeCharHint ? charHint : '', s, fetchImpl);
+        if (!webText) return null;
+
+        runtime.stats.webSearches++;
+        runtime.stats.lastInfo = `联网获取（${webText.length} 字）并已沉淀`;
+
+        // 第 3 步：自动沉淀入库，下次直接秒命中
+        if (s.autoSaveToKb) {
+            const topic = query.slice(0, 48);
+            upsertLocalKb(topic, webText, tokenizeQuery(query));
+            if (s.kbBackend === 'hindsight_first' && s.hindsightUrl && s.hindsightUrl.trim()) {
+                // 异步写入 Hindsight，不拖慢主聊天
+                retainToHindsight(topic, webText, s, fetchImpl).catch(() => {});
+            }
+        }
+
+        return { query, text: webText, source: '联网并已沉淀' };
+    }
+
+    function buildHiddenInjectionBlock(text) {
+        return [
+            '<background_reference>',
+            '以下为已核实的背景参考资料。请将其当作你原本就熟知的常识自然融入剧情与对话中；严禁在正文中输出任何网址、链接、引用编号、或“根据搜索/资料显示”等打破沉浸感的字样。',
+            text,
+            '</background_reference>',
+        ].join('\n');
+    }
+
+    function setHiddenPrompt(ctx, text) {
+        if (!ctx || typeof ctx.setExtensionPrompt !== 'function') return;
+        const IN_CHAT = ctx.extension_prompt_types?.IN_CHAT ?? 1;
+        const USER_ROLE = ctx.extension_prompt_roles?.USER ?? 1;
+        // depth=0, scan=false (不误触发世界书), role=USER (置于末尾保护前缀 Prompt Cache)
+        ctx.setExtensionPrompt(EXT_PROMPT_KEY, text || '', IN_CHAT, 0, false, USER_ROLE);
+    }
+
+    function clearHiddenPrompt() {
+        const ctx = getSTContext();
+        if (ctx) setHiddenPrompt(ctx, '');
+    }
+
+    // ==================== 6. SillyTavern generate_interceptor ====================
+
+    async function stKbResearchInterceptor(chat, _contextSize, _abort, type) {
+        const ctx = getSTContext();
+        const s = getSettings();
+        clearHiddenPrompt();
+
+        if (!s.enabled || !ctx) return;
+        // 跳过后台 quiet 请求（如摘要、其他扩展的内部调用），避免浪费 token
+        if (type === 'quiet') return;
+
+        // regenerate / swipe 复用 3 分钟内的内存结果，不重复搜索
+        if ((type === 'regenerate' || type === 'swipe') && runtime.lastResult && Date.now() - runtime.lastResult.ts < 180000) {
+            setHiddenPrompt(ctx, buildHiddenInjectionBlock(runtime.lastResult.text));
+            return;
+        }
+
+        const list = Array.isArray(chat) ? chat : (ctx.chat || []);
+        let latestUser = '';
+        for (let i = list.length - 1; i >= 0; i--) {
+            const m = list[i];
+            if (m && m.is_user && !m.is_system && typeof m.mes === 'string' && m.mes.trim()) {
+                latestUser = m.mes.trim();
+                break;
+            }
+        }
+        if (!latestUser) return;
+
+        const armed = runtime.armedOnce;
+        runtime.armedOnce = false;
+        syncChatToggleBtn();
+
+        const charHint = String(ctx.name2 || '').trim();
+        try {
+            const res = await resolveResearchForMessage(latestUser, { charHint, armed, settings: s });
+            if (res && res.text) {
+                runtime.lastResult = { ...res, ts: Date.now() };
+                setHiddenPrompt(ctx, buildHiddenInjectionBlock(res.text));
+                if (s.showToast) {
+                    notify('info', `${res.source}：已无楼层注入 ${res.text.length} 字纯净背景`);
+                }
+                refreshStatusUI();
+            }
+        } catch (e) {
+            notify('warning', `联网检索跳过：${e?.message || e}`);
+        }
+    }
+
+    // ==================== 7. UI：输入框 🔍 按钮 + 扩展设置面板 ====================
+
+    function syncChatToggleBtn() {
+        if (typeof document === 'undefined') return;
+        const btn = document.getElementById('st-kbr-arm-btn');
+        if (!btn) return;
+        btn.classList.toggle('is-armed', runtime.armedOnce);
+        btn.title = runtime.armedOnce
+            ? 'ST KB Research：已开启本轮联网查资料（发送后自动复位）'
+            : 'ST KB Research：点击后下一条消息将先查知识库、未命中则联网深搜';
+    }
+
+    function mountChatToggleBtn() {
+        if (typeof document === 'undefined') return;
+        const s = getSettings();
+        const existing = document.getElementById('st-kbr-arm-btn');
+        if (!s.showChatToggle) {
+            if (existing) existing.remove();
+            return;
+        }
+        if (existing) return;
+
+        const host = document.getElementById('leftSendForm') || document.getElementById('send_form');
+        if (!host) {
+            setTimeout(mountChatToggleBtn, 1000);
+            return;
+        }
+        const btn = document.createElement('div');
+        btn.id = 'st-kbr-arm-btn';
+        btn.className = 'fa-solid fa-magnifying-glass interactable st-kbr-chat-btn';
+        btn.setAttribute('role', 'button');
+        btn.addEventListener('click', () => {
+            runtime.armedOnce = !runtime.armedOnce;
+            syncChatToggleBtn();
+        });
+        host.appendChild(btn);
+        syncChatToggleBtn();
+    }
+
+    function renderKbListHtml() {
+        const list = loadLocalKb();
+        if (!list.length) {
+            return '<div class="st-kbr-hint">暂无本地沉淀词条。联网查过一次后会自动保存在这里。</div>';
+        }
+        return list.slice(0, 30).map((item) => `
+            <div class="st-kbr-kb-item" data-id="${escapeHtml(item.id)}">
+                <div class="st-kbr-kb-head">
+                    <span>${escapeHtml(item.topic)}</span>
+                    <button type="button" class="menu_button st-kbr-del" data-id="${escapeHtml(item.id)}">删</button>
+                </div>
+                <div class="st-kbr-kb-body">${escapeHtml(item.summary)}</div>
+            </div>
+        `).join('');
+    }
+
+    function escapeHtml(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function refreshStatusUI() {
+        if (typeof document === 'undefined') return;
+        const box = document.getElementById('st-kbr-stats-box');
+        if (box) {
+            const count = loadLocalKb().length;
+            box.innerHTML = [
+                `本地知识库词条：${count} 条 ｜ 知识库命中：${runtime.stats.kbHits} 次 ｜ 联网搜索：${runtime.stats.webSearches} 次`,
+                `最近状态：${escapeHtml(runtime.stats.lastInfo)}`,
+            ].join('<br>');
+        }
+        const kbEl = document.getElementById('st-kbr-kb-list');
+        if (kbEl) kbEl.innerHTML = renderKbListHtml();
+    }
+
+    function mountSettingsUI() {
+        if (typeof document === 'undefined') return;
+        const host = document.getElementById('extensions_settings');
+        if (!host) {
+            setTimeout(mountSettingsUI, 800);
+            return;
+        }
+        if (document.getElementById('st-kbr-panel')) return;
+
+        const s = getSettings();
+        const wrap = document.createElement('div');
+        wrap.id = 'st-kbr-panel';
+        wrap.className = 'st-kbr-settings';
+        wrap.innerHTML = `
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b>ST KB Research（知识库优先 · 无楼层联网）</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <label class="st-kbr-check"><input id="st-kbr-enabled" type="checkbox"><span>启用插件</span></label>
+                    <label class="st-kbr-check"><input id="st-kbr-show-btn" type="checkbox"><span>在输入框旁显示 🔍「本轮查资料」快捷按钮</span></label>
+
+                    <div class="st-kbr-row">
+                        <span>触发策略</span>
+                        <select id="st-kbr-trigger" class="text_pole">
+                            <option value="kb_auto_web_manual">知识库自动查，联网手动点 🔍 或「查：」（最省钱）</option>
+                            <option value="manual_only">纯手动（点 🔍 或「查：」才查库+联网）</option>
+                            <option value="auto_smart">智能自动（知识库未命中且似疑问才联网）</option>
+                        </select>
+                    </div>
+                    <div class="st-kbr-row">
+                        <span>单次注入上限（字）</span>
+                        <input id="st-kbr-max-chars" class="text_pole" type="number" min="150" max="2000" step="100" style="width:95px">
+                    </div>
+                    <div class="st-kbr-hint">所有结果自动剥离网址、域名与引用角标，以 depth 0 临时隐藏块注入，绝不生成额外楼层、不破坏前缀缓存。</div>
+
+                    <div class="st-kbr-section">知识库沉淀（避免重复搜索）</div>
+                    <div class="st-kbr-row">
+                        <span>知识库后端</span>
+                        <select id="st-kbr-kb-backend" class="text_pole">
+                            <option value="hindsight_first">优先 Hindsight，未配置时用本地知识库</option>
+                            <option value="local">仅使用插件内置本地知识库</option>
+                        </select>
+                    </div>
+                    <label class="st-kbr-field"><span>Hindsight 地址（可选，如 http://127.0.0.1:8888）</span><input id="st-kbr-hs-url" class="text_pole" type="text" placeholder="留空则使用本地知识库"></label>
+                    <label class="st-kbr-field"><span>Hindsight Bank ID</span><input id="st-kbr-hs-bank" class="text_pole" type="text"></label>
+                    <label class="st-kbr-field"><span>Hindsight API Key（如启用了鉴权）</span><input id="st-kbr-hs-key" class="text_pole" type="password"></label>
+                    <label class="st-kbr-check"><input id="st-kbr-autosave" type="checkbox"><span>联网搜到新资料后自动沉淀进知识库</span></label>
+
+                    <div class="st-kbr-section">联网搜索源（知识库未命中时才调用）</div>
+                    <div class="st-kbr-row">
+                        <span>搜索方式</span>
+                        <select id="st-kbr-provider" class="text_pole">
+                            <option value="llm">原生联网模型代查（推荐：Gemini/Perplexity/:online）</option>
+                            <option value="tavily">Tavily Search API（0 规划 token）</option>
+                            <option value="deepseek_search">DeepSeek Search API（中文极强·0 规划 token）</option>
+                            <option value="serper">Serper Google API（0 规划 token）</option>
+                        </select>
+                    </div>
+                    <div id="st-kbr-llm-opts">
+                        <label class="st-kbr-field"><span>联网模型 Base URL（OpenAI 兼容）</span><input id="st-kbr-llm-url" class="text_pole" type="text" placeholder="https://your-api.com/v1"></label>
+                        <label class="st-kbr-field"><span>联网模型 API Key</span><input id="st-kbr-llm-key" class="text_pole" type="password"></label>
+                        <label class="st-kbr-field"><span>联网模型名</span><input id="st-kbr-llm-model" class="text_pole" type="text" placeholder="如 gemini-2.5-flash / sonar / xxx:online"></label>
+                        <label class="st-kbr-field"><span>可选附加 JSON 参数</span><input id="st-kbr-llm-extra" class="text_pole" type="text" placeholder='如 {"enable_search":true}'></label>
+                    </div>
+                    <div id="st-kbr-api-opts">
+                        <label class="st-kbr-field"><span>搜索服务 API Key（Tavily / DeepSeek / Serper）</span><input id="st-kbr-search-key" class="text_pole" type="password"></label>
+                    </div>
+
+                    <div id="st-kbr-stats-box" class="st-kbr-box"></div>
+                    <div class="st-kbr-actions">
+                        <button id="st-kbr-add-btn" type="button" class="menu_button">手动添一条知识</button>
+                        <button id="st-kbr-clear-btn" type="button" class="menu_button">清空本地库</button>
+                    </div>
+                    <div id="st-kbr-kb-list" class="st-kbr-kb-list"></div>
+                </div>
+            </div>
+        `;
+        host.appendChild(wrap);
+
+        const bindCheck = (id, key, onChange) => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.checked = Boolean(s[key]);
+            el.addEventListener('change', () => {
+                s[key] = el.checked;
+                saveSettings();
+                if (onChange) onChange();
+            });
+        };
+        const bindInput = (id, key, transform, onChange) => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.value = String(s[key] ?? '');
+            el.addEventListener('change', () => {
+                s[key] = transform ? transform(el.value) : el.value;
+                saveSettings();
+                if (onChange) onChange();
+            });
+        };
+
+        const toggleProviderBox = () => {
+            const isLlm = s.searchProvider === 'llm';
+            const llmBox = document.getElementById('st-kbr-llm-opts');
+            const apiBox = document.getElementById('st-kbr-api-opts');
+            if (llmBox) llmBox.style.display = isLlm ? '' : 'none';
+            if (apiBox) apiBox.style.display = isLlm ? 'none' : '';
+        };
+
+        bindCheck('st-kbr-enabled', 'enabled');
+        bindCheck('st-kbr-show-btn', 'showChatToggle', mountChatToggleBtn);
+        bindCheck('st-kbr-autosave', 'autoSaveToKb');
+        bindInput('st-kbr-trigger', 'triggerMode');
+        bindInput('st-kbr-max-chars', 'maxInjectChars', (v) => Math.max(150, Math.min(2000, Number(v) || 600)));
+        bindInput('st-kbr-kb-backend', 'kbBackend');
+        bindInput('st-kbr-hs-url', 'hindsightUrl', (v) => v.trim());
+        bindInput('st-kbr-hs-bank', 'hindsightBankId', (v) => v.trim() || 'st_web_kb');
+        bindInput('st-kbr-hs-key', 'hindsightApiKey', (v) => v.trim());
+        bindInput('st-kbr-provider', 'searchProvider', null, toggleProviderBox);
+        bindInput('st-kbr-llm-url', 'llmBaseUrl', (v) => v.trim());
+        bindInput('st-kbr-llm-key', 'llmApiKey', (v) => v.trim());
+        bindInput('st-kbr-llm-model', 'llmModel', (v) => v.trim());
+        bindInput('st-kbr-llm-extra', 'llmExtraBody', (v) => v.trim());
+        bindInput('st-kbr-search-key', 'searchApiKey', (v) => v.trim());
+
+        toggleProviderBox();
+        refreshStatusUI();
+
+        const addBtn = document.getElementById('st-kbr-add-btn');
+        if (addBtn) {
+            addBtn.addEventListener('click', () => {
+                const topic = window.prompt('输入主题/词条名（如：红魔之里）：');
+                if (!topic || !topic.trim()) return;
+                const summary = window.prompt('输入纯净背景设定内容：');
+                if (!summary || !summary.trim()) return;
+                upsertLocalKb(topic.trim(), stripUrlsAndCitations(summary, s.maxInjectChars));
+                refreshStatusUI();
+            });
+        }
+
+        const clearBtn = document.getElementById('st-kbr-clear-btn');
+        if (clearBtn) {
+            clearBtn.addEventListener('click', () => {
+                if (!window.confirm('确定清空插件本地知识库吗？')) return;
+                saveLocalKb([]);
+                refreshStatusUI();
+            });
+        }
+
+        const kbList = document.getElementById('st-kbr-kb-list');
+        if (kbList) {
+            kbList.addEventListener('click', (ev) => {
+                const del = ev.target?.closest?.('.st-kbr-del');
+                if (!del) return;
+                const id = del.getAttribute('data-id');
+                saveLocalKb(loadLocalKb().filter((it) => it.id !== id));
+                refreshStatusUI();
+            });
+        }
+    }
+
+    function bindLifecycleEvents() {
+        const ctx = getSTContext();
+        if (!ctx || !ctx.eventSource || !ctx.eventTypes) return;
+        const { eventSource, eventTypes } = ctx;
+        const clearEvents = [eventTypes.GENERATION_ENDED, eventTypes.GENERATION_STOPPED, eventTypes.CHAT_CHANGED].filter(Boolean);
+        for (const ev of clearEvents) {
+            eventSource.on(ev, clearHiddenPrompt);
+        }
+    }
+
+    // 注册全局 generate_interceptor（SillyTavern 按 manifest.json 中的函数名调用）
+    if (typeof globalThis !== 'undefined') {
+        globalThis.stKbResearchInterceptor = stKbResearchInterceptor;
+    }
+
+    if (typeof window !== 'undefined') {
+        const boot = () => {
+            mountSettingsUI();
+            mountChatToggleBtn();
+            bindLifecycleEvents();
+        };
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', boot, { once: true });
+        } else {
+            boot();
+        }
+    }
+
+    const exported = {
+        DEFAULT_SETTINGS,
+        stripUrlsAndCitations,
+        tokenizeQuery,
+        upsertLocalKb,
+        queryLocalKb,
+        loadLocalKb,
+        saveLocalKb,
+        queryHindsight,
+        retainToHindsight,
+        extractQueryFromUserMessage,
+        resolveResearchForMessage,
+        buildHiddenInjectionBlock,
+        stKbResearchInterceptor,
+    };
+
+    if (typeof globalThis !== 'undefined') {
+        globalThis.StKbResearch = exported;
+    }
+    if (typeof module !== 'undefined' && module.exports) {
+        module.exports = exported;
+    }
+})();
