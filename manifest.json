@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "sakezerto",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "homePage": "https://github.com/sakezerto/st-kb-research",
     "auto_update": true,
     "generate_interceptor": "stKbResearchInterceptor"
