@@ -16,7 +16,13 @@ const info = {
 };
 
 async function init(router) {
+    router.get('/ping', (_req, res) => {
+        res.setHeader('X-ST-KBR-Proxy', '1');
+        res.json({ ok: true, id: info.id });
+    });
+
     router.post('/hindsight', async (req, res) => {
+        res.setHeader('X-ST-KBR-Proxy', '1');
         try {
             const { url, apiKey, body } = req.body || {};
             if (!url || typeof url !== 'string') {

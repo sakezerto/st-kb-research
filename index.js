@@ -384,14 +384,29 @@
         const endpoint = `${base}/v1/default/banks/${bankId}/memories/recall`;
         try {
             const resp = await postHindsight(endpoint, { query: 'ping', budget: 'low', max_tokens: 64 }, settings, fetchImpl);
+            const viaProxy = Boolean(resp.headers?.get?.('x-st-kbr-proxy'));
+            let detail = '';
+            try {
+                const txt = await resp.text();
+                if (txt) {
+                    try {
+                        const j = JSON.parse(txt);
+                        detail = j?.detail || j?.error || j?.message || txt.slice(0, 140);
+                    } catch {
+                        detail = txt.slice(0, 140);
+                    }
+                }
+            } catch {
+                // ignore
+            }
             if (resp.ok) return { ok: true, message: `连接成功 (${base})` };
             if (resp.status === 401 || resp.status === 403) {
-                return { ok: false, message: `鉴权失败 (HTTP ${resp.status})，请检查 hsk_ 开头的 API Key` };
+                return { ok: false, message: `鉴权失败 (HTTP ${resp.status})：${detail || '请检查 hsk_ 开头的 API Key'}` };
             }
-            if (resp.status === 404 && settings.hindsightUseServerProxy) {
-                return { ok: false, message: '未检测到酒馆服务端代理插件（请将 server-plugin/index.js 放入 SillyTavern/plugins/st-kb-research-proxy/ 并启用 enableServerPlugins）' };
+            if (resp.status === 404 && settings.hindsightUseServerProxy && !viaProxy) {
+                return { ok: false, message: '未检测到酒馆服务端代理插件（请确认已重启酒馆容器、启用 enableServerPlugins，且 plugins/st-kb-research-proxy/ 下有 index.js）' };
             }
-            return { ok: false, message: `服务返回 HTTP ${resp.status}` };
+            return { ok: false, message: `Hindsight 返回 HTTP ${resp.status}${detail ? `：${detail}` : ''}` };
         } catch (e) {
             return { ok: false, message: `浏览器直连被 CORS 拦截（Hindsight Cloud 不允许浏览器跨域直连，请勾选服务端代理或使用反代/本地知识库）：${e?.message || e}` };
         }
