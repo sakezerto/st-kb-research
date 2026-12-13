@@ -19,6 +19,7 @@
         judgeBaseUrl: '',
         judgeApiKey: '',
         judgeModel: '',
+        judgeMaxTokens: 256,
         // 是否每轮自动查知识库（0 主模型 token）
         autoQueryKb: true,
         showChatToggle: true,
@@ -28,6 +29,7 @@
         hindsightUrl: '',
         hindsightBankId: 'st_web_kb',
         hindsightApiKey: '',
+        hindsightUseServerProxy: false,
         autoSaveToKb: true,
         kbTtlDays: 30,
 
@@ -296,27 +298,40 @@
         return base;
     }
 
+    async function postHindsight(endpoint, payloadObj, settings, fetchImpl = fetch) {
+        const apiKey = String(settings.hindsightApiKey || '').trim();
+        if (settings.hindsightUseServerProxy) {
+            const ctx = getSTContext();
+            const headers = typeof ctx?.getRequestHeaders === 'function'
+                ? ctx.getRequestHeaders()
+                : { 'Content-Type': 'application/json' };
+            return fetchImpl('/api/plugins/st-kb-research-proxy/hindsight', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ url: endpoint, apiKey, body: payloadObj }),
+            });
+        }
+        const headers = { 'Content-Type': 'application/json' };
+        if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+        return fetchImpl(endpoint, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payloadObj),
+        });
+    }
+
     async function queryHindsight(query, settings, fetchImpl = fetch) {
         const base = normalizeHindsightUrl(settings.hindsightUrl);
         if (!base) return null;
         const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
         const endpoint = `${base}/v1/default/banks/${bankId}/memories/recall`;
 
-        const headers = { 'Content-Type': 'application/json' };
-        if (settings.hindsightApiKey) {
-            headers.Authorization = `Bearer ${settings.hindsightApiKey.trim()}`;
-        }
-
         try {
-            const resp = await fetchImpl(endpoint, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({
-                    query: String(query || '').slice(0, 300),
-                    budget: 'low',
-                    max_tokens: Math.min(800, Number(settings.maxInjectChars) || 600),
-                }),
-            });
+            const resp = await postHindsight(endpoint, {
+                query: String(query || '').slice(0, 300),
+                budget: 'low',
+                max_tokens: Math.min(800, Number(settings.maxInjectChars) || 600),
+            }, settings, fetchImpl);
             if (!resp.ok) return null;
             const data = await resp.json();
             const items = Array.isArray(data?.results) ? data.results : (Array.isArray(data?.memories) ? data.memories : []);
@@ -335,18 +350,14 @@
         const base = normalizeHindsightUrl(settings.hindsightUrl);
         if (!base || !summary) return false;
         const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
-        const headers = { 'Content-Type': 'application/json' };
-        if (settings.hindsightApiKey) {
-            headers.Authorization = `Bearer ${settings.hindsightApiKey.trim()}`;
-        }
-        const payload = JSON.stringify({
+        const payloadObj = {
             items: [
                 {
                     content: `【${topic}】\n${summary}`,
                     context: 'st_kb_research',
                 },
             ],
-        });
+        };
 
         // 兼容自部署 (/memories) 与 Hindsight Cloud (/memories/retain)
         const endpoints = [
@@ -355,7 +366,7 @@
         ];
         for (const endpoint of endpoints) {
             try {
-                const resp = await fetchImpl(endpoint, { method: 'POST', headers, body: payload });
+                const resp = await postHindsight(endpoint, payloadObj, settings, fetchImpl);
                 if (resp.ok) return true;
                 if (resp.status !== 404 && resp.status !== 405) return false;
             } catch (e) {
@@ -371,23 +382,18 @@
         if (!base) return { ok: false, message: '请先填写 Hindsight 地址（Cloud 填 https://api.hindsight.vectorize.io）' };
         const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
         const endpoint = `${base}/v1/default/banks/${bankId}/memories/recall`;
-        const headers = { 'Content-Type': 'application/json' };
-        if (settings.hindsightApiKey) {
-            headers.Authorization = `Bearer ${settings.hindsightApiKey.trim()}`;
-        }
         try {
-            const resp = await fetchImpl(endpoint, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ query: 'ping', budget: 'low', max_tokens: 64 }),
-            });
+            const resp = await postHindsight(endpoint, { query: 'ping', budget: 'low', max_tokens: 64 }, settings, fetchImpl);
             if (resp.ok) return { ok: true, message: `连接成功 (${base})` };
             if (resp.status === 401 || resp.status === 403) {
                 return { ok: false, message: `鉴权失败 (HTTP ${resp.status})，请检查 hsk_ 开头的 API Key` };
             }
+            if (resp.status === 404 && settings.hindsightUseServerProxy) {
+                return { ok: false, message: '未检测到酒馆服务端代理插件（请将 server-plugin/index.js 放入 SillyTavern/plugins/st-kb-research-proxy/ 并启用 enableServerPlugins）' };
+            }
             return { ok: false, message: `服务返回 HTTP ${resp.status}` };
         } catch (e) {
-            return { ok: false, message: `请求失败（可能是跨域 CORS 拦截或地址不可达）：${e?.message || e}` };
+            return { ok: false, message: `浏览器直连被 CORS 拦截（Hindsight Cloud 不允许浏览器跨域直连，请勾选服务端代理或使用反代/本地知识库）：${e?.message || e}` };
         }
     }
 
@@ -570,16 +576,18 @@
                         { role: 'system', content: sysPrompt },
                         { role: 'user', content: userParts.join('\n') },
                     ],
-                    max_tokens: 32,
+                    max_tokens: Math.max(64, Number(settings.judgeMaxTokens) || 256),
                     temperature: 0,
                     stream: false,
                 }),
             });
             if (!resp.ok) return { needSearch: false, query: '', skippedReason: `HTTP ${resp.status}` };
             const data = await resp.json();
-            const raw = String(data?.choices?.[0]?.message?.content || '')
-                .replace(/<think>[\s\S]*?<\/think>/gi, '')
-                .split(/\r?\n/)[0]
+            const rawContent = String(data?.choices?.[0]?.message?.content || '')
+                .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+                .trim();
+            const lines = rawContent.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+            const raw = (lines[lines.length - 1] || '')
                 .replace(/^[「『"'\s]+|[」』"'\s。.!！?？]+$/g, '')
                 .trim();
 
@@ -874,6 +882,10 @@
                         <label class="st-kbr-field"><span>判定模型 Base URL（留空复用联网模型）</span><input id="st-kbr-judge-url" class="text_pole" type="text" placeholder="留空复用下方联网模型 Base URL"></label>
                         <label class="st-kbr-field"><span>判定模型 API Key（留空复用联网模型）</span><input id="st-kbr-judge-key" class="text_pole" type="password" placeholder="留空复用下方 Key"></label>
                         <label class="st-kbr-field"><span>判定模型名（留空复用联网模型）</span><input id="st-kbr-judge-model" class="text_pole" type="text" placeholder="如 gemini-2.5-flash-lite / gpt-4o-mini"></label>
+                        <div class="st-kbr-row">
+                            <span>判定最大输出 tokens</span>
+                            <input id="st-kbr-judge-maxtok" class="text_pole" type="number" min="64" max="2048" step="64" style="width:95px">
+                        </div>
                     </div>
                     <label class="st-kbr-check"><input id="st-kbr-show-btn" type="checkbox"><span>在输入框旁显示 🔍「本轮查资料」快捷按钮（点亮可强制本轮联网）</span></label>
                     <div class="st-kbr-row">
@@ -891,8 +903,9 @@
                         </select>
                     </div>
                     <label class="st-kbr-field"><span>Hindsight 地址（Cloud 填 https://api.hindsight.vectorize.io）</span><input id="st-kbr-hs-url" class="text_pole" type="text" placeholder="https://api.hindsight.vectorize.io 或留空用本地库"></label>
-                    <label class="st-kbr-field"><span>Hindsight Bank ID</span><input id="st-kbr-hs-bank" class="text_pole" type="text"></label>
+                    <label class="st-kbr-field"><span>Hindsight Bank ID（建议英文/数字/下划线）</span><input id="st-kbr-hs-bank" class="text_pole" type="text" placeholder="如 konosuba_kb"></label>
                     <label class="st-kbr-field"><span>Hindsight API Key（Cloud 填 hsk_ 开头密钥）</span><input id="st-kbr-hs-key" class="text_pole" type="password"></label>
+                    <label class="st-kbr-check"><input id="st-kbr-hs-proxy" type="checkbox"><span>通过酒馆服务端代理转发 Hindsight（解决官方 Cloud 浏览器 CORS 拦截，需安装仓库内 server-plugin）</span></label>
                     <div class="st-kbr-actions">
                         <button id="st-kbr-hs-test" type="button" class="menu_button">测试 Hindsight 连接</button>
                     </div>
@@ -970,10 +983,12 @@
         bindCheck('st-kbr-auto-search', 'autoSearch', toggleAutoPolicyRow);
         bindCheck('st-kbr-show-btn', 'showChatToggle', mountChatToggleBtn);
         bindCheck('st-kbr-autosave', 'autoSaveToKb');
+        bindCheck('st-kbr-hs-proxy', 'hindsightUseServerProxy');
         bindInput('st-kbr-auto-policy', 'autoSearchPolicy', null, toggleAutoPolicyRow);
         bindInput('st-kbr-judge-url', 'judgeBaseUrl', (v) => v.trim());
         bindInput('st-kbr-judge-key', 'judgeApiKey', (v) => v.trim());
         bindInput('st-kbr-judge-model', 'judgeModel', (v) => v.trim());
+        bindInput('st-kbr-judge-maxtok', 'judgeMaxTokens', (v) => Math.max(64, Math.min(2048, Number(v) || 256)));
         bindInput('st-kbr-max-chars', 'maxInjectChars', (v) => Math.max(150, Math.min(2000, Number(v) || 600)));
         bindInput('st-kbr-kb-backend', 'kbBackend');
         bindInput('st-kbr-hs-url', 'hindsightUrl', (v) => v.trim());
