@@ -10,8 +10,15 @@
         enabled: true,
         // 独立自动搜索总开关（默认关 = 仅查知识库，点 🔍 或「查：」才联网）
         autoSearch: false,
-        // 自动搜索开启后的策略: 'smart' (仅似疑问/查设定时自动联网，省 token) | 'always' (知识库未命中即自动联网)
-        autoSearchPolicy: 'smart',
+        // 自动搜索开启后的策略:
+        // 'ai_lite' (推荐): 极简 AI 判定 (~150 tok)，不需要则 SKIP，需要则提炼精准词再查库/联网
+        // 'smart' (0 tok): 仅本地正则匹配疑问/查设定词
+        // 'always': 知识库未命中即自动联网
+        autoSearchPolicy: 'ai_lite',
+        // 轻量 AI 判定可选独立配置（留空则自动复用下方联网模型的 URL / Key / 模型）
+        judgeBaseUrl: '',
+        judgeApiKey: '',
+        judgeModel: '',
         // 是否每轮自动查知识库（0 主模型 token）
         autoQueryKb: true,
         showChatToggle: true,
@@ -527,6 +534,65 @@
         }
     }
 
+    // ==================== 4.5 轻量 AI 判定（~150 token：决定 SKIP 或提炼精准词） ====================
+
+    async function judgeSearchWithLiteAi(userQuery, prevAiTail, charHint, settings, fetchImpl = fetch) {
+        const base = normalizeBaseUrl(settings.judgeBaseUrl || settings.llmBaseUrl);
+        const key = String(settings.judgeApiKey || settings.llmApiKey || '').trim();
+        const model = String(settings.judgeModel || settings.llmModel || '').trim();
+        if (!base || !model) {
+            return { needSearch: false, query: '', skippedReason: '未配置判定/联网模型' };
+        }
+
+        const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+        const sysPrompt = [
+            '你是极简联网检索判定器。判断用户发言中是否包含需要外部查证的现实知识、专有名词、作品设定、历史地理、武器装备或冷门梗。',
+            '严格只输出一行纯文本：',
+            '- 普通日常对话、情绪互动、通用常识、或无需查证：只输出 SKIP',
+            '- 需要查证：只输出 1 个最精准的中文搜索词（不超过20字），严禁解释和多余标点。',
+        ].join('\n');
+
+        const userParts = [];
+        if (charHint) userParts.push(`作品/角色：${charHint}`);
+        if (prevAiTail) userParts.push(`上文末尾：${String(prevAiTail).slice(-120)}`);
+        userParts.push(`用户发言：${String(userQuery || '').slice(0, 200)}`);
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (key) headers.Authorization = `Bearer ${key}`;
+
+        try {
+            const resp = await fetchImpl(endpoint, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                    model,
+                    messages: [
+                        { role: 'system', content: sysPrompt },
+                        { role: 'user', content: userParts.join('\n') },
+                    ],
+                    max_tokens: 32,
+                    temperature: 0,
+                    stream: false,
+                }),
+            });
+            if (!resp.ok) return { needSearch: false, query: '', skippedReason: `HTTP ${resp.status}` };
+            const data = await resp.json();
+            const raw = String(data?.choices?.[0]?.message?.content || '')
+                .replace(/<think>[\s\S]*?<\/think>/gi, '')
+                .split(/\r?\n/)[0]
+                .replace(/^[「『"'\s]+|[」』"'\s。.!！?？]+$/g, '')
+                .trim();
+
+            if (!raw || /^SKIP\b/i.test(raw) || /^(?:无需|不用|不需要)/.test(raw)) {
+                return { needSearch: false, query: '', skippedReason: 'AI 判定无需搜索' };
+            }
+            return { needSearch: true, query: raw.slice(0, 32) };
+        } catch (e) {
+            console.warn('[ST KB Research] 轻量 AI 判定失败，本次跳过:', e);
+            return { needSearch: false, query: '', skippedReason: '判定请求异常' };
+        }
+    }
+
     // ==================== 5. 统一编排：查库优先 → 联网补缺 → 自动沉淀 ====================
 
     function extractQueryFromUserMessage(userText) {
@@ -540,7 +606,17 @@
         return { query: raw.slice(0, 180), explicitWeb: false, explicitNo };
     }
 
-    async function resolveResearchForMessage(userText, { charHint = '', armed = false, settings, fetchImpl = fetch } = {}) {
+    async function lookupKb(query, s, fetchImpl) {
+        if (s.kbBackend === 'hindsight_first' && s.hindsightUrl && s.hindsightUrl.trim()) {
+            const hsText = await queryHindsight(query, s, fetchImpl);
+            if (hsText) return { text: hsText, source: 'Hindsight 知识库' };
+        }
+        const localText = queryLocalKb(query, s.kbTtlDays, s.maxInjectChars);
+        if (localText) return { text: localText, source: '本地知识库' };
+        return null;
+    }
+
+    async function resolveResearchForMessage(userText, { charHint = '', prevAiTail = '', armed = false, settings, fetchImpl = fetch } = {}) {
         const s = settings || getSettings();
         if (!s.enabled) return null;
 
@@ -553,49 +629,62 @@
             return null;
         }
 
-        // 第 1 步：优先查知识库（0 主模型 token，不重复搜）
-        let kbText = null;
-        let kbSource = '';
-
-        if (s.kbBackend === 'hindsight_first' && s.hindsightUrl && s.hindsightUrl.trim()) {
-            kbText = await queryHindsight(query, s, fetchImpl);
-            if (kbText) kbSource = 'Hindsight 知识库';
-        }
-        if (!kbText) {
-            kbText = queryLocalKb(query, s.kbTtlDays, s.maxInjectChars);
-            if (kbText) kbSource = '本地知识库';
-        }
-
-        if (kbText) {
+        // 第 1 步：先用原话查知识库（0 主模型 token，不重复搜）
+        const directHit = await lookupKb(query, s, fetchImpl);
+        if (directHit) {
             runtime.stats.kbHits++;
-            runtime.stats.lastInfo = `命中${kbSource}（${kbText.length} 字 · 0 搜索消耗）`;
-            return { query, text: kbText, source: kbSource };
+            runtime.stats.lastInfo = `命中${directHit.source}（${directHit.text.length} 字 · 0 搜索消耗）`;
+            return { query, text: directHit.text, source: directHit.source };
         }
 
-        // 第 2 步：知识库未命中，决定是否联网
-        const autoTriggered = Boolean(s.autoSearch) && (
-            s.autoSearchPolicy === 'always' || SMART_NEED_SEARCH_RE.test(query)
-        );
-        const allowWeb = wantWeb || autoTriggered;
+        // 第 2 步：知识库未命中，决定是否联网 & 提炼精准搜索词
+        let finalQuery = query;
+        let allowWeb = wantWeb;
+
+        if (!allowWeb && s.autoSearch) {
+            if (s.autoSearchPolicy === 'ai_lite') {
+                const judged = await judgeSearchWithLiteAi(query, prevAiTail, s.includeCharHint ? charHint : '', s, fetchImpl);
+                if (!judged.needSearch || !judged.query) {
+                    runtime.stats.lastInfo = `轻量 AI 判定跳过（${judged.skippedReason || '无需联网'}）`;
+                    return null;
+                }
+                finalQuery = judged.query;
+                allowWeb = true;
+
+                // 用 AI 提炼出的精准词再查一次知识库，命中即省下联网！
+                if (finalQuery !== query) {
+                    const refinedHit = await lookupKb(finalQuery, s, fetchImpl);
+                    if (refinedHit) {
+                        runtime.stats.kbHits++;
+                        runtime.stats.lastInfo = `精准词「${finalQuery}」命中${refinedHit.source}（0 联网）`;
+                        return { query: finalQuery, text: refinedHit.text, source: refinedHit.source };
+                    }
+                }
+            } else if (s.autoSearchPolicy === 'always') {
+                allowWeb = true;
+            } else if (SMART_NEED_SEARCH_RE.test(query)) {
+                allowWeb = true;
+            }
+        }
+
         if (!allowWeb) return null;
 
-        const webText = await runWebSearch(query, s.includeCharHint ? charHint : '', s, fetchImpl);
+        const webText = await runWebSearch(finalQuery, s.includeCharHint ? charHint : '', s, fetchImpl);
         if (!webText) return null;
 
         runtime.stats.webSearches++;
-        runtime.stats.lastInfo = `联网获取（${webText.length} 字）并已沉淀`;
+        runtime.stats.lastInfo = `联网「${finalQuery.slice(0, 24)}」（${webText.length} 字）并已沉淀`;
 
         // 第 3 步：自动沉淀入库，下次直接秒命中
         if (s.autoSaveToKb) {
-            const topic = query.slice(0, 48);
-            upsertLocalKb(topic, webText, tokenizeQuery(query));
+            const topic = finalQuery.slice(0, 48);
+            upsertLocalKb(topic, webText, tokenizeQuery(finalQuery));
             if (s.kbBackend === 'hindsight_first' && s.hindsightUrl && s.hindsightUrl.trim()) {
-                // 异步写入 Hindsight，不拖慢主聊天
                 retainToHindsight(topic, webText, s, fetchImpl).catch(() => {});
             }
         }
 
-        return { query, text: webText, source: '联网并已沉淀' };
+        return { query: finalQuery, text: webText, source: '联网并已沉淀' };
     }
 
     function buildHiddenInjectionBlock(text) {
@@ -639,10 +728,14 @@
 
         const list = Array.isArray(chat) ? chat : (ctx.chat || []);
         let latestUser = '';
+        let prevAiTail = '';
         for (let i = list.length - 1; i >= 0; i--) {
             const m = list[i];
-            if (m && m.is_user && !m.is_system && typeof m.mes === 'string' && m.mes.trim()) {
+            if (!m || m.is_system || typeof m.mes !== 'string' || !m.mes.trim()) continue;
+            if (!latestUser && m.is_user) {
                 latestUser = m.mes.trim();
+            } else if (latestUser && !m.is_user) {
+                prevAiTail = m.mes.trim().slice(-120);
                 break;
             }
         }
@@ -654,7 +747,7 @@
 
         const charHint = String(ctx.name2 || '').trim();
         try {
-            const res = await resolveResearchForMessage(latestUser, { charHint, armed, settings: s });
+            const res = await resolveResearchForMessage(latestUser, { charHint, prevAiTail, armed, settings: s });
             if (res && res.text) {
                 runtime.lastResult = { ...res, ts: Date.now() };
                 setHiddenPrompt(ctx, buildHiddenInjectionBlock(res.text));
@@ -769,11 +862,18 @@
                     <label class="st-kbr-check"><input id="st-kbr-auto-kb" type="checkbox"><span>每轮自动查知识库（0 联网费用，命中直接注入）</span></label>
                     <label class="st-kbr-check"><input id="st-kbr-auto-search" type="checkbox"><span>开启自动联网搜索（知识库未命中时自动联网，无需每次点 🔍）</span></label>
                     <div id="st-kbr-auto-policy-row" class="st-kbr-row">
-                        <span>自动搜索时机</span>
+                        <span>自动搜索判定</span>
                         <select id="st-kbr-auto-policy" class="text_pole">
-                            <option value="smart">智能省流（仅似疑问/查设定时自动联网）</option>
+                            <option value="ai_lite">轻量 AI 判定（推荐·读懂生僻词并提炼精准词，~150 tok）</option>
+                            <option value="smart">本地正则省流（0 tok，仅匹配疑问/查设定词）</option>
                             <option value="always">知识库未命中时每轮都自动联网</option>
                         </select>
+                    </div>
+                    <div id="st-kbr-judge-opts">
+                        <div class="st-kbr-hint">轻量 AI 判定默认直接复用下方「联网模型」的接口与 Key；如需单独指定更便宜的模型（如 flash-lite / mini），在下面选填即可：</div>
+                        <label class="st-kbr-field"><span>判定模型 Base URL（留空复用联网模型）</span><input id="st-kbr-judge-url" class="text_pole" type="text" placeholder="留空复用下方联网模型 Base URL"></label>
+                        <label class="st-kbr-field"><span>判定模型 API Key（留空复用联网模型）</span><input id="st-kbr-judge-key" class="text_pole" type="password" placeholder="留空复用下方 Key"></label>
+                        <label class="st-kbr-field"><span>判定模型名（留空复用联网模型）</span><input id="st-kbr-judge-model" class="text_pole" type="text" placeholder="如 gemini-2.5-flash-lite / gpt-4o-mini"></label>
                     </div>
                     <label class="st-kbr-check"><input id="st-kbr-show-btn" type="checkbox"><span>在输入框旁显示 🔍「本轮查资料」快捷按钮（点亮可强制本轮联网）</span></label>
                     <div class="st-kbr-row">
@@ -860,7 +960,9 @@
 
         const toggleAutoPolicyRow = () => {
             const row = document.getElementById('st-kbr-auto-policy-row');
+            const judgeBox = document.getElementById('st-kbr-judge-opts');
             if (row) row.style.display = s.autoSearch ? '' : 'none';
+            if (judgeBox) judgeBox.style.display = (s.autoSearch && s.autoSearchPolicy === 'ai_lite') ? '' : 'none';
         };
 
         bindCheck('st-kbr-enabled', 'enabled');
@@ -868,7 +970,10 @@
         bindCheck('st-kbr-auto-search', 'autoSearch', toggleAutoPolicyRow);
         bindCheck('st-kbr-show-btn', 'showChatToggle', mountChatToggleBtn);
         bindCheck('st-kbr-autosave', 'autoSaveToKb');
-        bindInput('st-kbr-auto-policy', 'autoSearchPolicy');
+        bindInput('st-kbr-auto-policy', 'autoSearchPolicy', null, toggleAutoPolicyRow);
+        bindInput('st-kbr-judge-url', 'judgeBaseUrl', (v) => v.trim());
+        bindInput('st-kbr-judge-key', 'judgeApiKey', (v) => v.trim());
+        bindInput('st-kbr-judge-model', 'judgeModel', (v) => v.trim());
         bindInput('st-kbr-max-chars', 'maxInjectChars', (v) => Math.max(150, Math.min(2000, Number(v) || 600)));
         bindInput('st-kbr-kb-backend', 'kbBackend');
         bindInput('st-kbr-hs-url', 'hindsightUrl', (v) => v.trim());
@@ -973,6 +1078,7 @@
         queryHindsight,
         retainToHindsight,
         testHindsightConnection,
+        judgeSearchWithLiteAi,
         extractQueryFromUserMessage,
         resolveResearchForMessage,
         buildHiddenInjectionBlock,
