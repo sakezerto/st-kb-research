@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const info = {
-    version: '1.9.1',
+    version: '1.9.2',
     id: 'st-kb-research-proxy',
     name: 'ST KB Research Hindsight Proxy',
     description: 'Forward Hindsight API requests server-side to bypass browser CORS restrictions.',
@@ -79,7 +79,7 @@ async function init(router) {
 }
 
 // 保留 v1.9.0 的完整转发逻辑，独立安装时无需依赖扩展文件。
-const ALLOWED_HOST_RE = /^(?:api\.hindsight\.vectorize\.io|localhost|127\.0\.0\.1)$/i;
+const ALLOWED_HOST_RE = /^(?:api\.hindsight\.vectorize\.io|api\.hindsight\.ai|localhost|127\.0\.0\.1)$/i;
 const builtin = { version: info.version, handleHindsight: builtinHandleHindsight };
 
 async function builtinHandleHindsight(req, res) {

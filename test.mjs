@@ -149,8 +149,8 @@ test('创建先 PUT，仅遇 404/405 回退 POST，非法 ID 不发请求', asyn
             return json({}, calls.length === 1 ? status : 201);
         });
         assert.equal(result.ok, status !== 403);
-        const expected = [[banks + '/bank', 'PUT', { name: '备注' }]];
-        if ([404, 405].includes(status)) expected.push([banks, 'POST', { bank_id: 'bank', name: '备注' }]);
+        const expected = [[banks + '/bank', 'PUT', { name: '备注 (bank)' }]];
+        if ([404, 405].includes(status)) expected.push([banks, 'POST', { bank_id: 'bank', name: '备注 (bank)' }]);
         assert.deepEqual(calls, expected);
     }
     let called = false;
@@ -211,10 +211,12 @@ async function checkProxyRules(proxy) {
         }
         else assert.deepEqual(JSON.parse(opts.body), { name: 'a' });
     }
+    assert.equal(await send('GET', 'https://api.hindsight.ai/v1/default/banks'), 201);
+    assert.equal(await send('GET', 'https://api.hindsight.ai.invalid'), 403);
     assert.equal(await send('GET', base + '.invalid'), 403);
     assert.equal(await send('GET', 'file://localhost/path'), 400);
     for (const method of ['HEAD', 'TRACE', 'CONNECT']) assert.equal(await send(method), 405);
-    assert.equal(calls.length, 6);
+    assert.equal(calls.length, 7);
     for (const host of ['localhost', '127.0.0.1']) assert.equal(await send('GET', 'http://' + host), 201);
     for (const empty of [null, undefined]) {
         await send('DELETE', scoped + '/id', empty);
@@ -347,6 +349,258 @@ const parent = 'hsk_parent_private';
 const child = 'hsk_child_private';
 const cloud = () => Object.assign(s, { hindsightUrl: base, hindsightApiKey: parent, autoProvisionChatKb: true });
 const issued = { id: 'new', key: child, key_prefix: 'hsk_ch' };
+
+function proxyResponse(status, data, method = 'POST') {
+    const resp = json(data, status);
+    resp.headers.set('X-ST-KBR-Proxy', '1');
+    if (method) resp.headers.set('X-ST-KBR-Method', method);
+    return resp;
+}
+
+test('新版代理保留上游错误、字段路径和操作名，先脱敏再截断', async () => {
+    cloud();
+    s.hindsightUseServerProxy = true;
+    s.hindsightScopedKeys.other = { apiKey: 'local-secret' };
+    for (const [status, data, expected] of [
+        [400, { detail: 'invalid ' + parent }, 'invalid [已隐藏]'],
+        [422, { detail: [{ loc: ['body', 'allowed_bank_ids', 0], msg: 'invalid local-secret' },
+            { loc: ['body'], msg: child }] }, 'allowed_bank_ids.0: invalid [已隐藏]；[已隐藏]'],
+        [403, { error: { message: 'no access' } }, 'no access'],
+        [502, { error: 'gateway' }, 'gateway'],
+        [405, { message: 'unsupported' }, 'unsupported'],
+    ]) {
+        const mock = async () => proxyResponse(status, data);
+        const result = await kb.createHindsightScopedKey('abc', '', s, mock);
+        assert.equal(result.needsProxyUpdate, undefined);
+        assert.equal(result.status, status);
+        assert.equal(result.detail, expected);
+        assert.equal(result.message, `签发范围子密钥失败 (HTTP ${status})：${expected}`);
+        const connection = await kb.testHindsightConnection(s, mock);
+        assert.ok(connection.message.includes(expected));
+        assert.doesNotMatch(JSON.stringify([result, connection]), /server-plugin|private|local-secret/);
+    }
+    const html = await kb.listHindsightBanks(s, async () => new Response('<p>bad  request</p> ' + 'x'.repeat(160) + parent + ' tail', { status: 500 }));
+    assert.match(html.detail, /^bad request x+/);
+    assert.equal(html.detail.length, 180);
+    assert.doesNotMatch(html.detail, /hsk/);
+    for (const status of [400, 401, 403, 422, 500, 501, 502]) {
+        const res = await kb.listHindsightBanks(s, async () => json({ detail: 'oops' }, status));
+        assert.equal(res.needsProxyUpdate, undefined);
+        assert.match(res.message, /同步云端记忆库列表失败.*oops/);
+    }
+    assert.match((await kb.listHindsightBanks(s, async () => json({}))).message, /返回数据格式异常/);
+    assert.match((await kb.listHindsightScopedKeys(s, async () => new Response('bad'))).message, /返回数据格式异常/);
+    assert.match((await kb.listHindsightBanks(s, async () => { throw Error(parent); })).message, /未收到有效/);
+});
+
+test('云端名称、同步选项与子密钥名称只显示一次 ID，轮换添加短后缀', async () => {
+    cloud();
+    s.autoProvisionChatKb = false;
+    for (const remark of ['', ' bank ', undefined]) assert.equal(kb.formatCloudBankName(' bank ', remark), 'bank');
+    const label = '角色名 (bank)';
+    assert.equal(kb.formatCloudBankName('bank', '角色名'), label);
+    assert.equal(kb.formatCloudBankName('bank', label), label);
+    const names = [];
+    const mock = async (url, opts) => {
+        if (opts.body) names.push(JSON.parse(opts.body).name);
+        return json(url === scoped ? { ...issued, id: 'key' + names.length } : {});
+    };
+    await kb.createHindsightBank('bank', label, s, mock);
+    assert.equal(s.kbCatalog[0].name, label);
+    await kb.createHindsightScopedKey('bank', label, s, mock);
+    await kb.rotateHindsightScopedKey('bank', label, s, mock);
+    assert.deepEqual(names.slice(0, 2), [label, 'ST - ' + label]);
+    assert.match(names[2], /^ST - 角色名 \(bank\) #[a-z0-9]{4,6}$/i);
+    const { field } = mountPanel();
+    install('fetch', async () => json({ banks: [{ bank_id: 'bank', name: label }] }));
+    await field('sync').onclick();
+    assert.equal(field('chat-kb-select').options.find(o => o.value === 'bank').text, label);
+});
+
+test('重名 400/409 最多重试一次，长 Unicode 名称保留后缀，其他错误不重试', async () => {
+    cloud();
+    for (const [status, detail, count] of [[400, 'already exists', 2], [409, '重复', 2], [400, 'invalid', 1], [403, 'duplicate', 1]]) {
+        const names = [];
+        const result = await kb.createHindsightScopedKey('abc', '🧩'.repeat(280), s, async (_, opts) => {
+            names.push(JSON.parse(opts.body).name);
+            return names.length === 2 && status === 400 ? json(issued) : json({ detail }, status);
+        });
+        assert.equal(result.ok, count === 2 && status === 400);
+        assert.equal(names.length, count);
+        assert.ok(names.every(name => Array.from(name).length === 255));
+        if (count === 2) assert.match(names[1], / #[a-z0-9]{4,6}$/i);
+    }
+});
+
+test('删除 Bank 和撤销密钥区分上游 404 与代理故障，兼容两个云端域名', async () => {
+    for (const domain of ['hindsight.ai', 'hindsight.vectorize.io']) {
+        for (const prefix of ['', 'ui.']) assert.equal(kb.normalizeHindsightUrl('https://' + prefix + domain + '/'), 'https://api.' + domain);
+        s.hindsightUrl = 'https://' + domain;
+        assert.match((await kb.deleteHindsightBank('abc', s)).message, /主密钥/);
+    }
+    cloud();
+    assert.equal((await kb.deleteHindsightBank('bad/id', s)).ok, false);
+    s.hindsightUseServerProxy = true;
+    s.hindsightScopedKeys.abc = { keyId: 'id' };
+    for (const mock of [async () => json({}, 404), async () => json({}, 405), async () => proxyResponse(404, {}, ''), async () => proxyResponse(200, {}, '')]) {
+        assert.ok((await kb.deleteHindsightBank('abc', s, mock)).needsProxyUpdate);
+        assert.ok((await kb.revokeHindsightScopedKey('id', s, mock)).needsProxyUpdate);
+        assert.ok(s.hindsightScopedKeys.abc);
+    }
+    const missing = async () => proxyResponse(404, {}, 'DELETE');
+    assert.ok((await kb.deleteHindsightBank('abc', s, missing)).notFound);
+    assert.ok((await kb.revokeHindsightScopedKey('id', s, missing)).notFound);
+    assert.equal(s.hindsightScopedKeys.abc, undefined);
+    const denied = await kb.deleteHindsightBank('abc', s, async () => proxyResponse(403, { detail: 'denied' }, 'DELETE'));
+    assert.match(denied.message, /删除云端记忆库失败.*403.*denied/);
+    let request;
+    const ok = await kb.deleteHindsightBank('abc', s, async (_, opts) => {
+        request = JSON.parse(opts.body);
+        return proxyResponse(200, {}, 'DELETE');
+    });
+    assert.ok(ok.deletedCloud);
+    assert.deepEqual(request, { url: banks + '/abc', method: 'DELETE', apiKey: parent });
+});
+
+test('删除先处理云端，仅撤销专属密钥，清除本地桶及跨对话绑定', async () => {
+    cloud();
+    kb.setChatBoundKbId('abc');
+    Object.assign(s.chatKbBindings, { B: 'abc', C: 'other' });
+    s.hindsightScopedKeys.abc = { keyId: 'local', apiKey: child };
+    kb.runtime.lastResult = { kbId: 'abc' };
+    kb.saveLocalKb([{ topic: 'x' }], 'abc');
+    kb.saveLocalKb([{ topic: 'y' }], 'other');
+    let saves = 0;
+    ctx.saveMetadataDebounced = () => saves++;
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+        calls.push([url, opts.method, opts.body]);
+        return json({ keys: [
+            { id: 'local', allowed_bank_ids: ['abc'] },
+            { id: 'cloud', allowed_bank_ids: ['abc'] },
+            { id: 'shared', allowed_bank_ids: ['abc', 'other'] },
+            { id: 'other', allowed_bank_ids: ['other'] },
+            { id: 'expired', allowed_bank_ids: ['abc'], revoked_at: 'yesterday' },
+            { id: 'unknown' },
+        ] });
+    };
+    const result = await kb.deleteKnowledgeBase({ kbId: ' abc ', deleteCloud: true, revokeScopedKeys: true, fetchImpl });
+    assert.ok(result.ok && result.deletedCloud && !result.warning);
+    assert.equal(result.revokedCount, 2);
+    assert.deepEqual(calls, [[banks + '/abc', 'DELETE', undefined], [scoped, 'GET', undefined],
+        [scoped + '/local', 'DELETE', undefined], [scoped + '/cloud', 'DELETE', undefined]]);
+    assert.deepEqual(JSON.parse(storage.get(v2)), { other: [{ topic: 'y' }] });
+    assert.deepEqual(s.chatKbBindings, { A: '', B: '', C: 'other' });
+    assert.deepEqual(ctx.chatMetadata[mod], { boundKbId: '' });
+    assert.equal(saves, 1);
+    assert.equal(kb.runtime.lastResult, null);
+    assert.equal(s.hindsightScopedKeys.abc, undefined);
+    assert.ok(!s.kbCatalog.some(item => item.id === 'abc'));
+    ctx.chatId = 'B';
+    ctx.chatMetadata = { [mod]: { boundKbId: 'abc' } };
+    assert.equal(kb.getEffectiveKbId(), 'global');
+    install('fetch', fetchImpl);
+    await kb.stKbResearchInterceptor([{ is_user: true, mes: '测试' }]);
+    assert.deepEqual(calls.slice(4).map(c => c[0]), [banks + '/global/memories/recall']);
+});
+
+test('云端多库范围覆盖过时的本地记录，列表不可用时也跳过本地多库密钥', async () => {
+    cloud();
+    for (const listAvailable of [true, false]) {
+        s.hindsightScopedKeys.abc = { keyId: 'shared', allowedBankIds: listAvailable ? ['abc'] : ['abc', 'other'] };
+        const calls = [];
+        const result = await kb.deleteKnowledgeBase({ kbId: 'abc', revokeScopedKeys: true, fetchImpl: async (url, opts) => {
+            calls.push([url, opts.method]);
+            return json({ keys: [{ id: 'shared', allowed_bank_ids: ['abc', 'other'] }] }, listAvailable ? 200 : 500);
+        } });
+        assert.deepEqual(calls, [[scoped, 'GET']]);
+        assert.equal(result.revokedCount, 0);
+        assert.equal(result.warning, !listAvailable);
+    }
+});
+
+test('云端删除失败保留本地，默认库已不存在时继续清理并报告密钥故障', async () => {
+    cloud();
+    kb.setChatBoundKbId('global');
+    kb.saveLocalKb([{ topic: 'x' }]);
+    s.hindsightScopedKeys.global = { keyId: 'old' };
+    const before = structuredClone(s);
+    const calls = [];
+    const options = { kbId: 'global', deleteCloud: true, revokeScopedKeys: true };
+    const denied = await kb.deleteKnowledgeBase({ ...options, fetchImpl: async url => {
+        calls.push(url);
+        return json({ detail: 'denied' }, 403);
+    } });
+    assert.equal(denied.ok, false);
+    assert.deepEqual(calls, [banks + '/global']);
+    assert.deepEqual(s, before);
+    assert.equal(kb.loadLocalKb().length, 1);
+    const result = await kb.deleteKnowledgeBase({ ...options, fetchImpl: async url => json({}, url === banks + '/global' ? 404 : 403) });
+    assert.ok(result.ok && result.warning && result.cloudNotFound && !result.deletedCloud);
+    assert.match(result.message, /默认.*拉取云端子密钥列表失败.*撤销范围子密钥失败/);
+    assert.equal(kb.getEffectiveKbId(), 'global');
+    assert.deepEqual(s.kbCatalog, []);
+    assert.deepEqual(kb.loadLocalKb(), []);
+});
+
+test('删除面板切换时关闭，取消确认不操作，确认后清理云端和本地', async () => {
+    cloud();
+    s.autoProvisionChatKb = false;
+    kb.setChatBoundKbId('abc');
+    kb.saveLocalKb([{ topic: 'x' }]);
+    const { field, events, ui } = mountPanel();
+    const open = () => field('delete-open').onclick();
+    const confirm = () => field('delete-confirm').onclick();
+    const form = field('delete-form');
+    const select = id => field('chat-kb-select').onchange({ target: { value: id } });
+    open();
+    assert.match(field('delete-target').textContent, /abc.*本地 1 条.*绑定 1/);
+    field('new').onclick();
+    assert.ok(form.hidden);
+    open();
+    assert.ok(field('create-form').hidden);
+    select('other');
+    assert.ok(form.hidden);
+    open();
+    field('unbind').onclick();
+    assert.ok(form.hidden);
+    open();
+    ctx.chatId = 'B';
+    ctx.chatMetadata = {};
+    events.change();
+    assert.ok(form.hidden);
+    const calls = [];
+    install('fetch', async url => { calls.push(url); return json({ keys: [] }); });
+    await confirm();
+    select('abc');
+    open();
+    assert.ok(!form.hidden && field('del-cloud').checked && field('del-scoped').checked);
+    let prompt;
+    window.confirm = text => { prompt = text; return false; };
+    await confirm();
+    assert.match(prompt, /abc.*\n永久删除云端 Bank.*\n永久撤销/);
+    assert.deepEqual(calls, []);
+    assert.equal(ui.loadLocalKb().length, 1);
+    window.confirm = () => true;
+    assert.ok((await confirm()).ok);
+    assert.deepEqual(calls, [banks + '/abc', scoped]);
+    assert.ok(form.hidden);
+    assert.deepEqual(ui.loadLocalKb('abc'), []);
+    field('hs-url').value = '';
+    ui.saveLocalKb([{ topic: 'default' }]);
+    open();
+    assert.match(field('delete-target').textContent, /全局默认/);
+    for (const key of ['del-cloud', 'del-scoped']) {
+        assert.ok(field(key + '-row').hidden);
+        assert.equal(field(key).checked, false);
+    }
+    window.confirm = text => { prompt = text; return true; };
+    assert.ok((await confirm()).ok);
+    assert.match(prompt, /保留云端 Bank.*\n不撤销/);
+    assert.deepEqual(calls, [banks + '/abc', scoped]);
+    assert.deepEqual(ui.loadLocalKb(), []);
+    assert.ok(!s.kbCatalog.some(item => item.id === 'global'));
+});
 
 test('静默填充后拉取列表和测试连接分别读取最新主密钥', async () => {
     s.hindsightUrl = base;
@@ -635,7 +889,7 @@ async function proxyFixture(t) {
     return { proxy, root, plugin, extension, file, temp, ping, post: routes['POST /hindsight'] };
 }
 
-const proxyPing = { ok: true, id: 'st-kb-research-proxy', version: '1.9.1' };
+const proxyPing = { ok: true, id: 'st-kb-research-proxy', version: '1.9.2' };
 const handlerURL = new URL('./server-plugin/handler.js', import.meta.url);
 
 test('仅安装加载器时内置代理执行全部安全规则，整目录安装可加载本地副本', async t => {
@@ -666,11 +920,15 @@ test('代理优先加载扩展，按修改时间热更新，损坏或缺少处�
     assert.equal(await post(), 1);
     assert.deepEqual(await ping(), { ...proxyPing, source: 'extension', version: '2.0' });
     assert.equal(await post(), 2);
+    const fallbackWarning = t.mock.method(console, 'warn', () => {});
     for (const broken of ['module.exports = {', 'module.exports = { version: "invalid" };']) {
         update(broken);
         assert.deepEqual(await ping(), { ...proxyPing, source: 'builtin' });
         await checkProxyRules(proxy);
     }
+    assert.equal(fallbackWarning.mock.callCount(), 1);
+    assert.match(fallbackWarning.mock.calls[0].arguments[0], /使用内置代理/);
+    fallbackWarning.mock.restore();
     update(next);
     assert.equal(await post(), 1);
 });

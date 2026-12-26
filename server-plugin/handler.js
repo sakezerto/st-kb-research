@@ -1,5 +1,5 @@
-const version = '1.9.1';
-const ALLOWED_HOST_RE = /^(?:api\.hindsight\.vectorize\.io|localhost|127\.0\.0\.1)$/i;
+const version = '1.9.2';
+const ALLOWED_HOST_RE = /^(?:api\.hindsight\.vectorize\.io|api\.hindsight\.ai|localhost|127\.0\.0\.1)$/i;
 
 function handlePing(_req, res, { id = 'st-kb-research-proxy', source = 'extension' } = {}) {
     res.setHeader('X-ST-KBR-Proxy', '1');
