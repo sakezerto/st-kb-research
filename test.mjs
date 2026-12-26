@@ -2,7 +2,9 @@ import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import kb from './index.js';
-import proxy from './server-plugin/index.js';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const mod = 'st_kb_research';
 const v1 = mod + '_local_kb_v1';
@@ -80,7 +82,7 @@ test('同名主题按对话隔离，旧签名和显式指定库均可用', () =>
 });
 
 test('多对话 recall、联网自动沉淀、retain 回退和连接测试均使用对应 Bank', async () => {
-    Object.assign(s, { hindsightUrl: base, llmBaseUrl: 'https://model', llmModel: 'mock' });
+    Object.assign(s, { hindsightUrl: base, hindsightApiKey: parent, llmBaseUrl: 'https://model', llmModel: 'mock' });
     const calls = [];
     let hit = false;
     const fetchImpl = async (url, opts) => {
@@ -179,7 +181,7 @@ test('前端代理封装和旧代理提示', async () => {
     assert.ok((await kb.createHindsightBank('test', '', s, legacyProxy)).needsProxyUpdate);
 });
 
-test('服务端代理白名单、默认方法、请求体与响应头', async () => {
+async function checkProxyRules(proxy) {
     let route;
     await proxy.init({ get() {}, post(path, handler) { if (path === '/hindsight') route = handler; } });
     const calls = [];
@@ -193,6 +195,7 @@ test('服务端代理白名单、默认方法、请求体与响应头', async ()
         };
         await route({ body: { method, url, apiKey: ' test ', body: arguments.length < 3 ? { name: 'a' } : payload } }, res);
         assert.equal(headers['X-ST-KBR-Proxy'], '1');
+        if (res.code !== 405) assert.equal(headers['X-ST-KBR-Method'], method || 'POST');
         return res.code;
     }
     for (const method of ['GET', 'PUT', 'POST', undefined, 'PATCH', 'DELETE']) {
@@ -200,21 +203,26 @@ test('服务端代理白名单、默认方法、请求体与响应头', async ()
         const [url, opts] = calls.at(-1);
         assert.equal(url, banks);
         assert.equal(opts.method, method || 'POST');
+        assert.equal(opts.redirect, 'error');
         assert.equal(opts.headers.Authorization, 'Bearer test');
-        if (method === 'GET') assert.equal('body' in opts, false);
+        if (method === 'GET') {
+            assert.equal('body' in opts, false);
+            assert.equal('Content-Type' in opts.headers, false);
+        }
         else assert.deepEqual(JSON.parse(opts.body), { name: 'a' });
     }
     assert.equal(await send('GET', base + '.invalid'), 403);
     assert.equal(await send('GET', 'file://localhost/path'), 400);
     for (const method of ['HEAD', 'TRACE', 'CONNECT']) assert.equal(await send(method), 405);
     assert.equal(calls.length, 6);
+    for (const host of ['localhost', '127.0.0.1']) assert.equal(await send('GET', 'http://' + host), 201);
     for (const empty of [null, undefined]) {
         await send('DELETE', scoped + '/id', empty);
         const opts = calls.at(-1)[1];
         assert.equal('body' in opts, false);
         assert.equal('Content-Type' in opts.headers, false);
     }
-});
+}
 
 test('判定模型改写查询后仍按发起时的知识库查找', async () => {
     Object.assign(s, { autoSearch: true, judgeBaseUrl: 'https://mock', judgeModel: 'mock' });
@@ -292,7 +300,8 @@ test('面板新建、手动同步、切换对话、清空、解绑和延迟召�
     assert.equal(select.value, 'custom');
     assert.equal(select.options.at(-1).text, '作品 (custom)');
     const calls = [];
-    s.hindsightUrl = base;
+    field('hs-url').value = base;
+    field('hs-url').oninput();
     install('fetch', async url => { calls.push(url); return json({}); });
     field('add-btn').onclick();
     field('topic').value = '主题';
@@ -321,7 +330,7 @@ test('面板新建、手动同步、切换对话、清空、解绑和延迟召�
     assert.equal(prompts.at(-1), '');
     assert.equal(ui.runtime.lastResult, null);
     assert.equal(ui.runtime.lastDebug.injectedText, undefined);
-    s.hindsightUrl = '';
+    field('hs-url').value = '';
     await ui.stKbResearchInterceptor(chat, 0, null, 'swipe');
     assert.equal(prompts.at(-1), '');
     ui.upsertLocalKb('主题', '公共资料');
@@ -338,6 +347,107 @@ const parent = 'hsk_parent_private';
 const child = 'hsk_child_private';
 const cloud = () => Object.assign(s, { hindsightUrl: base, hindsightApiKey: parent, autoProvisionChatKb: true });
 const issued = { id: 'new', key: child, key_prefix: 'hsk_ch' };
+
+test('静默填充后拉取列表和测试连接分别读取最新主密钥', async () => {
+    s.hindsightUrl = base;
+    const { field } = mountPanel();
+    const calls = [];
+    install('fetch', async (url, opts) => {
+        calls.push([url, opts.headers.Authorization]);
+        return json({ keys: [] });
+    });
+    field('hs-key').value = ' ' + parent + ' ';
+    await field('scoped-fetch').onclick();
+    field('hs-key').value = 'hsk_updated_private';
+    await field('hs-test').onclick();
+    assert.deepEqual(calls, [
+        [scoped, 'Bearer ' + parent],
+        [banks + '/global/memories/recall', 'Bearer hsk_updated_private'],
+    ]);
+    assert.equal(field('hs-key-hint').textContent, '已录入主密钥（hsk_upda…，共 19 位）');
+});
+
+test('主密钥实时保存，短密钥及误填密码仅显示长度，地址变化刷新警告', () => {
+    s.hindsightUrl = base;
+    let saves = 0;
+    ctx.saveSettingsDebounced = () => saves++;
+    const { field } = mountPanel();
+    const hint = field('hs-key-hint');
+    assert.equal(hint.textContent, '未填写主密钥');
+    const before = saves;
+    field('hs-key').value = 'hsk_1234567';
+    field('hs-key').oninput();
+    assert.equal(s.hindsightApiKey, 'hsk_1234567');
+    assert.ok(saves > before);
+    assert.equal(hint.textContent, '已录入主密钥（共 11 位）');
+    field('hs-key').value = 'other-password';
+    field('hs-key').onchange();
+    assert.equal(hint.textContent, '⚠ 当前录入的密钥不是 hsk_ 开头（共 14 位），请确认未被浏览器自动填充为其他密码');
+    field('hs-url').value = 'https://local.example';
+    field('hs-url').oninput();
+    assert.equal(hint.textContent, '已录入主密钥（共 14 位）');
+});
+
+test('官方 Cloud 空密钥不发请求，只有非标准主密钥 401 提醒自动填充', async () => {
+    s.hindsightUrl = base;
+    s.hindsightApiKey = ' ';
+    let calls = 0;
+    const unauthorized = async () => { calls++; return json({}, 401); };
+    const check = () => kb.testHindsightConnection(s, unauthorized, 'global');
+    assert.deepEqual(await check(), { ok: false, message: '请先填写 Hindsight 主密钥（hsk_ 开头）。' });
+    assert.equal(calls, 0);
+    s.hindsightApiKey = 'other-password';
+    const result = await check();
+    assert.match(result.message, /HTTP 401.*当前密钥不是 hsk_ 开头，可能被浏览器自动填充，请清空后重新粘贴/);
+    assert.doesNotMatch(result.message, /other-password/);
+    s.hindsightApiKey = '';
+    s.hindsightScopedKeys.global = { apiKey: 'scoped-secret' };
+    assert.match((await check()).message, /HTTP 401.*范围子密钥/);
+    assert.equal(calls, 2);
+    s.useScopedKeys = false;
+    s.hindsightUrl = 'http://localhost:8888';
+    assert.match((await check()).message, /HTTP 401/);
+    assert.equal(calls, 3);
+});
+
+test('静默填充后面板一键建库通过代理创建云端 Bank 并签发子密钥', async () => {
+    const { ui, field } = mountPanel();
+    const id = ui.generateAutoKbId(ctx);
+    field('hs-url').value = base;
+    field('hs-key').value = parent;
+    field('hs-proxy').checked = true;
+    field('scoped-days').value = '30';
+    const calls = [];
+    install('fetch', async (_, opts) => {
+        const { method, url, apiKey } = JSON.parse(opts.body);
+        calls.push([method, url, apiKey]);
+        return json(url === scoped ? issued : {});
+    });
+    await field('auto-now').onclick();
+    assert.deepEqual(calls, [['PUT', banks + '/' + id, parent], ['POST', scoped, parent]]);
+    assert.equal(s.scopedKeyExpireDays, 30);
+    assert.equal(ui.getEffectiveKbId(), id);
+    assert.equal(s.hindsightScopedKeys[id].apiKey, child);
+});
+
+test('当前本地库轮换先 PUT 补建 Bank，失败则停止，成功才签发', async () => {
+    const id = 'st_rpg_f31e9eea';
+    kb.setChatBoundKbId(id);
+    const { field } = mountPanel();
+    field('hs-url').value = base;
+    field('hs-key').value = parent;
+    const calls = [];
+    install('fetch', async (url, opts) => {
+        calls.push([opts.method, url, opts.headers.Authorization]);
+        return json(url === scoped ? issued : {}, calls.length === 1 ? 403 : 200);
+    });
+    const put = ['PUT', banks + '/' + id, 'Bearer ' + parent];
+    assert.equal((await field('scoped-rotate').onclick()).ok, false);
+    assert.deepEqual(calls, [put]);
+    assert.ok((await field('scoped-rotate').onclick()).ok);
+    assert.deepEqual(calls, [put, put, ['POST', scoped, 'Bearer ' + parent]]);
+    assert.equal(s.hindsightScopedKeys[id].apiKey, child);
+});
 
 test('自动 ID 稳定、隔离对话并限制 slug 长度', () => {
     for (const [name2, slug] of [['纯中文', 'chat'], ['../Ab !__ 23中文', 'ab_23'], ['X'.repeat(200), 'x'.repeat(24)]]) {
@@ -480,6 +590,118 @@ test('切走后只写原对话设置，不修改新对话元数据', async () =>
     assert.deepEqual(s.chatKbBindings, { A: 'first' });
     assert.deepEqual(ctx.chatMetadata, {});
     assert.equal(kb.getEffectiveKbId(), 'global');
+});
+
+async function proxyFixture(t) {
+    const temp = mkdtempSync(join(tmpdir(), 'st-kbr-'));
+    const root = join(temp, 'SillyTavern');
+    const plugin = join(root, 'plugins', 'st-kb-research-proxy');
+    const extension = join(root, 'data', 'default-user', 'extensions', 'third-party', 'st-kb-research');
+    const file = join(extension, 'server-plugin', 'handler.js');
+    const require = createRequire(import.meta.url);
+    t.after(() => {
+        for (const key of Object.keys(require.cache)) {
+            if (key.startsWith(temp)) delete require.cache[key];
+        }
+        rmSync(temp, { recursive: true, force: true });
+    });
+    mkdirSync(plugin, { recursive: true });
+    for (const name of ['index.js', 'package.json']) {
+        copyFileSync(new URL('./server-plugin/' + name, import.meta.url), join(plugin, name));
+    }
+    const previous = process.env.ST_KBR_EXT_ROOT;
+    let proxy;
+    try {
+        process.env.ST_KBR_EXT_ROOT = root;
+        proxy = require(plugin);
+    } finally {
+        if (previous === undefined) delete process.env.ST_KBR_EXT_ROOT;
+        else process.env.ST_KBR_EXT_ROOT = previous;
+    }
+    const routes = {};
+    await proxy.init({
+        get(path, handler) { routes['GET ' + path] = handler; },
+        post(path, handler) { routes['POST ' + path] = handler; },
+    });
+    async function ping() {
+        const headers = {};
+        const result = await routes['GET /ping']({}, {
+            setHeader(k, v) { headers[k] = v; },
+            json(value) { return value; },
+        });
+        assert.equal(headers['X-ST-KBR-Proxy'], '1');
+        return result;
+    }
+    return { proxy, root, plugin, extension, file, temp, ping, post: routes['POST /hindsight'] };
+}
+
+const proxyPing = { ok: true, id: 'st-kb-research-proxy', version: '1.9.1' };
+const handlerURL = new URL('./server-plugin/handler.js', import.meta.url);
+
+test('仅安装加载器时内置代理执行全部安全规则，整目录安装可加载本地副本', async t => {
+    const { proxy, plugin, ping } = await proxyFixture(t);
+    assert.deepEqual(await ping(), { ...proxyPing, source: 'builtin' });
+    await checkProxyRules(proxy);
+    copyFileSync(handlerURL, join(plugin, 'handler.js'));
+    assert.deepEqual(await ping(), { ...proxyPing, source: 'local' });
+    await checkProxyRules(proxy);
+});
+
+test('代理优先加载扩展，按修改时间热更新，损坏或缺少处理器时回退并可恢复', async t => {
+    const { proxy, plugin, extension, file, ping, post } = await proxyFixture(t);
+    mkdirSync(join(extension, 'server-plugin'), { recursive: true });
+    copyFileSync(handlerURL, file);
+    copyFileSync(handlerURL, join(plugin, 'handler.js'));
+    assert.deepEqual(await ping(), { ...proxyPing, source: 'extension' });
+    await checkProxyRules(proxy);
+
+    let time = 1700000000;
+    function update(code) {
+        writeFileSync(file, code);
+        time += 10;
+        utimesSync(file, time, time);
+    }
+    const next = "let calls = 0; module.exports = { version: '2.0', handleHindsight() { return ++calls; } };";
+    update(next);
+    assert.equal(await post(), 1);
+    assert.deepEqual(await ping(), { ...proxyPing, source: 'extension', version: '2.0' });
+    assert.equal(await post(), 2);
+    for (const broken of ['module.exports = {', 'module.exports = { version: "invalid" };']) {
+        update(broken);
+        assert.deepEqual(await ping(), { ...proxyPing, source: 'builtin' });
+        await checkProxyRules(proxy);
+    }
+    update(next);
+    assert.equal(await post(), 1);
+});
+
+test('修改时间相同时仍按路径优先级切换处理器', async t => {
+    const { root, plugin, ping } = await proxyFixture(t);
+    const suffix = join('extensions', 'third-party', 'st-kb-research', 'server-plugin');
+    const directories = [
+        plugin,
+        join(root, 'data', 'alice', suffix),
+        join(root, suffix),
+        join(root, 'public', 'scripts', suffix),
+        join(root, 'data', 'default-user', suffix),
+    ];
+    for (const [i, dir] of directories.entries()) {
+        mkdirSync(dir, { recursive: true });
+        const file = join(dir, 'handler.js');
+        writeFileSync(file, `module.exports = { version: 'v${i}', handleHindsight() {} };`);
+        utimesSync(file, 1700000000, 1700000000);
+        assert.deepEqual(await ping(), { ...proxyPing, version: 'v' + i, source: i ? 'extension' : 'local' });
+    }
+});
+
+test('拒绝经目录链接指向酒馆根目录以外的处理器', async t => {
+    const { temp, extension, ping } = await proxyFixture(t);
+    const outside = join(temp, 'outside');
+    mkdirSync(outside);
+    copyFileSync(handlerURL, join(outside, 'handler.js'));
+    mkdirSync(extension, { recursive: true });
+    symlinkSync(outside, join(extension, 'server-plugin'), 'junction');
+    assert.deepEqual(await ping(), { ...proxyPing, source: 'builtin' });
 });
 
 test('发送前自动签发并立即使用，显式解绑后保持默认，手动建库可恢复绑定', async () => {

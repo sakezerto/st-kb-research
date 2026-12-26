@@ -845,15 +845,29 @@
         return false;
     }
 
+    function isHindsightCloud(base) {
+        try {
+            return new URL(base).hostname === 'api.hindsight.vectorize.io';
+        } catch {
+            return false;
+        }
+    }
+
     async function testHindsightConnection(settings, fetchImpl = fetch, kbId = getEffectiveKbId(settings)) {
         const base = normalizeHindsightUrl(settings.hindsightUrl);
         const auth = resolveHindsightDataAuth(kbId, settings);
         const report = (ok, text) => ({ ok, message: `${text}（Bank ${kbId}，${authLabel(auth)}）` });
         if (!base) return report(false, '请先填写 Hindsight 地址');
+        const cloud = isHindsightCloud(base);
+        const key = String(auth.apiKey ?? '').trim();
+        if (cloud && !key) return { ok: false, message: '请先填写 Hindsight 主密钥（hsk_ 开头）。' };
         const endpoint = `${base}/v1/default/banks/${encodeURIComponent(kbId)}/memories/recall`;
         try {
             const resp = await postHindsight(endpoint, { query: 'ping', budget: 'low', max_tokens: 64 }, settings, fetchImpl, auth);
             if (resp.ok) return report(true, '连接成功');
+            if (resp.status === 401 && cloud && auth.mode === 'parent_key' && !key.startsWith('hsk_')) {
+                return report(false, '鉴权失败 (HTTP 401)，当前密钥不是 hsk_ 开头，可能被浏览器自动填充，请清空后重新粘贴');
+            }
             if ([401, 403].includes(resp.status)) return report(false, `鉴权失败 (HTTP ${resp.status})，请检查密钥权限`);
             if (resp.status === 404 && settings.hindsightUseServerProxy && !resp.headers?.get?.('x-st-kbr-proxy')) {
                 return report(false, '未检测到酒馆服务端代理插件，请检查安装并重启酒馆');
@@ -1367,6 +1381,7 @@
     async function stKbResearchInterceptor(chat, _contextSize, _abort, type) {
         const ctx = getSTContext();
         const s = getSettings();
+        syncHindsightInputs(s);
         clearHiddenPrompt();
 
         if (!s.enabled || !ctx) return;
@@ -1519,6 +1534,51 @@
 
     let cloudKeys = null;
 
+    const syncedInputs = {
+        'hs-url': 'hindsightUrl', 'hs-key': 'hindsightApiKey',
+        'scoped-days': 'scopedKeyExpireDays', 'kb-backend': 'kbBackend',
+        'judge-url': 'judgeBaseUrl', 'judge-key': 'judgeApiKey', 'judge-model': 'judgeModel',
+        'llm-url': 'llmBaseUrl', 'llm-key': 'llmApiKey', 'llm-model': 'llmModel',
+        'search-key': 'searchApiKey',
+    };
+
+    function normalizeSyncedInput(id, value) {
+        return id === 'scoped-days' ? scopedDays(value) : value.trim();
+    }
+
+    function updateHindsightKeyHint(s) {
+        const hint = document.getElementById('st-kbr-hs-key-hint');
+        if (!hint) return;
+        const key = (document.getElementById('st-kbr-hs-key')?.value ?? s.hindsightApiKey ?? '').trim();
+        const url = document.getElementById('st-kbr-hs-url')?.value ?? s.hindsightUrl;
+        if (!key) {
+            hint.textContent = '未填写主密钥';
+        } else if (!key.startsWith('hsk_') && isHindsightCloud(normalizeHindsightUrl(url))) {
+            hint.textContent = `⚠ 当前录入的密钥不是 hsk_ 开头（共 ${key.length} 位），请确认未被浏览器自动填充为其他密码`;
+        } else {
+            const prefix = key.startsWith('hsk_') && key.length >= 12 ? key.slice(0, 8) + '…，' : '';
+            hint.textContent = `已录入主密钥（${prefix}共 ${key.length} 位）`;
+        }
+    }
+
+    function syncHindsightInputs(s) {
+        if (typeof document === 'undefined') return;
+        const previousUrl = s.hindsightUrl;
+        const previousKey = s.hindsightApiKey;
+        for (const [id, key] of Object.entries(syncedInputs)) {
+            const el = document.getElementById('st-kbr-' + id);
+            if (el) s[key] = normalizeSyncedInput(id, el.value);
+        }
+        const proxy = document.getElementById('st-kbr-hs-proxy');
+        if (proxy) s.hindsightUseServerProxy = proxy.checked;
+        saveSettings();
+        if (previousUrl !== s.hindsightUrl || previousKey !== s.hindsightApiKey) {
+            cloudKeys = null;
+            renderScopedList(s);
+        }
+        updateHindsightKeyHint(s);
+    }
+
     function renderScopedList(s) {
         const list = document.getElementById('st-kbr-scoped-list');
         if (!list) return;
@@ -1545,6 +1605,7 @@
     function refreshStatusUI() {
         if (typeof document === 'undefined') return;
         const s = getSettings();
+        updateHindsightKeyHint(s);
         const bound = getChatBoundKbId(getSTContext(), s);
         const fallback = defaultKbId(s);
         const id = bound || fallback;
@@ -1634,7 +1695,7 @@
                     <div id="st-kbr-judge-opts">
                         <div class="st-kbr-hint">轻量 AI 判定默认直接复用下方「联网模型」的接口与 Key；如需单独指定更便宜的模型（如 flash-lite / mini），在下面选填即可：</div>
                         <label class="st-kbr-field"><span>判定模型 Base URL（留空复用联网模型）</span><input id="st-kbr-judge-url" class="text_pole" type="text" placeholder="留空复用下方联网模型 Base URL"></label>
-                        <label class="st-kbr-field"><span>判定模型 API Key（留空复用联网模型）</span><input id="st-kbr-judge-key" class="text_pole" type="password" placeholder="留空复用下方 Key"></label>
+                        <label class="st-kbr-field"><span>判定模型 API Key（留空复用联网模型）</span><input id="st-kbr-judge-key" class="text_pole" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-1p-ignore="true" placeholder="留空复用下方 Key"></label>
                         <label class="st-kbr-field"><span>判定模型名（留空复用联网模型）</span><input id="st-kbr-judge-model" class="text_pole" type="text" placeholder="如 gemini-2.5-flash-lite / gpt-4o-mini"></label>
                         <div class="st-kbr-row">
                             <span>判定最大输出 tokens</span>
@@ -1688,7 +1749,8 @@
                     </div>
                     <label class="st-kbr-field"><span>Hindsight 地址（Cloud 填 https://api.hindsight.vectorize.io）</span><input id="st-kbr-hs-url" class="text_pole" type="text" placeholder="https://api.hindsight.vectorize.io 或留空用本地库"></label>
                     <label class="st-kbr-field"><span>全局默认知识库 / Bank ID（未单独绑定对话时使用）</span><input id="st-kbr-hs-bank" class="text_pole" type="text" placeholder="如 konosuba_kb"></label>
-                    <label class="st-kbr-field"><span>Hindsight 主密钥（Cloud 填 hsk_ 开头密钥）</span><input id="st-kbr-hs-key" class="text_pole" type="password"></label>
+                    <label class="st-kbr-field"><span>Hindsight 主密钥（Cloud 填 hsk_ 开头密钥）</span><input id="st-kbr-hs-key" class="text_pole" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-1p-ignore="true"></label>
+                    <small id="st-kbr-hs-key-hint" role="status"></small>
                     <label class="st-kbr-check"><input id="st-kbr-hs-proxy" type="checkbox"><span>通过酒馆服务端代理转发 Hindsight（解决官方 Cloud 浏览器 CORS 拦截，需安装仓库内 server-plugin）</span></label>
                     <div class="st-kbr-actions">
                         <button id="st-kbr-hs-test" type="button" class="menu_button">测试 Hindsight 连接</button>
@@ -1717,12 +1779,12 @@
                     </div>
                     <div id="st-kbr-llm-opts">
                         <label class="st-kbr-field"><span>联网模型 Base URL（OpenAI 兼容）</span><input id="st-kbr-llm-url" class="text_pole" type="text" placeholder="https://your-api.com/v1"></label>
-                        <label class="st-kbr-field"><span>联网模型 API Key</span><input id="st-kbr-llm-key" class="text_pole" type="password"></label>
+                        <label class="st-kbr-field"><span>联网模型 API Key</span><input id="st-kbr-llm-key" class="text_pole" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-1p-ignore="true"></label>
                         <label class="st-kbr-field"><span>联网模型名</span><input id="st-kbr-llm-model" class="text_pole" type="text" placeholder="如 gemini-2.5-flash / sonar / xxx:online"></label>
                         <label class="st-kbr-field"><span>可选附加 JSON 参数</span><input id="st-kbr-llm-extra" class="text_pole" type="text" placeholder='如 {"enable_search":true}'></label>
                     </div>
                     <div id="st-kbr-api-opts">
-                        <label class="st-kbr-field"><span>搜索服务 API Key（Tavily / DeepSeek / Serper）</span><input id="st-kbr-search-key" class="text_pole" type="password"></label>
+                        <label class="st-kbr-field"><span>搜索服务 API Key（Tavily / DeepSeek / Serper）</span><input id="st-kbr-search-key" class="text_pole" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-1p-ignore="true"></label>
                         <label class="st-kbr-check"><input id="st-kbr-distill" type="checkbox"><span>用轻量判定模型过滤无关搜索结果并提炼为中文（防止张冠李戴污染知识库）</span></label>
                     </div>
 
@@ -1767,11 +1829,13 @@
             const el = document.getElementById(id);
             if (!el) return;
             el.value = String(s[key] ?? '');
-            el.addEventListener('change', () => {
+            const update = event => {
                 s[key] = transform ? transform(el.value) : el.value;
                 saveSettings();
-                if (onChange) onChange();
-            });
+                if (onChange) onChange(event);
+            };
+            el.addEventListener('input', update);
+            el.addEventListener('change', update);
         };
 
         const toggleProviderBox = () => {
@@ -1797,25 +1861,27 @@
         bindCheck('st-kbr-distill', 'distillSearchResults');
         bindCheck('st-kbr-hs-proxy', 'hindsightUseServerProxy');
         bindInput('st-kbr-auto-policy', 'autoSearchPolicy', null, toggleAutoPolicyRow);
-        bindInput('st-kbr-judge-url', 'judgeBaseUrl', (v) => v.trim());
-        bindInput('st-kbr-judge-key', 'judgeApiKey', (v) => v.trim());
-        bindInput('st-kbr-judge-model', 'judgeModel', (v) => v.trim());
         bindInput('st-kbr-judge-maxtok', 'judgeMaxTokens', (v) => Math.max(64, Math.min(2048, Number(v) || 256)));
         bindInput('st-kbr-judge-floors', 'judgeContextFloors', (v) => Math.max(0, Math.min(8, Math.floor(Number(v) ?? 4))));
         bindInput('st-kbr-judge-custom', 'judgeCustomPrompt');
         bindInput('st-kbr-max-chars', 'maxInjectChars', (v) => Math.max(150, Math.min(2000, Number(v) || 600)));
-        bindInput('st-kbr-kb-backend', 'kbBackend');
         const resetCloudList = () => {
             cloudKeys = null;
             refreshStatusUI();
         };
-        bindInput('st-kbr-hs-url', 'hindsightUrl', (v) => v.trim(), resetCloudList);
         const field = key => document.getElementById('st-kbr-' + key);
         bindCheck('st-kbr-auto-provision', 'autoProvisionChatKb', refreshStatusUI);
         bindCheck('st-kbr-use-scoped', 'useScopedKeys', refreshStatusUI);
-        bindInput('st-kbr-scoped-days', 'scopedKeyExpireDays', scopedDays, () => {
-            field('scoped-days').value = s.scopedKeyExpireDays;
-        });
+        const onSyncedChange = {
+            'hs-url': resetCloudList,
+            'hs-key': resetCloudList,
+            'scoped-days': event => {
+                if (event?.type !== 'input') field('scoped-days').value = s.scopedKeyExpireDays;
+            },
+        };
+        for (const [id, key] of Object.entries(syncedInputs)) {
+            bindInput('st-kbr-' + id, key, value => normalizeSyncedInput(id, value), onSyncedChange[id]);
+        }
         const bank = field('hs-bank');
         bank.value = defaultKbId(s);
         bank.addEventListener('change', () => {
@@ -1827,13 +1893,8 @@
             } else notify('warning', result.message);
             bank.value = defaultKbId(s);
         });
-        bindInput('st-kbr-hs-key', 'hindsightApiKey', (v) => v.trim(), resetCloudList);
         bindInput('st-kbr-provider', 'searchProvider', null, toggleProviderBox);
-        bindInput('st-kbr-llm-url', 'llmBaseUrl', (v) => v.trim());
-        bindInput('st-kbr-llm-key', 'llmApiKey', (v) => v.trim());
-        bindInput('st-kbr-llm-model', 'llmModel', (v) => v.trim());
         bindInput('st-kbr-llm-extra', 'llmExtraBody', (v) => v.trim());
-        bindInput('st-kbr-search-key', 'searchApiKey', (v) => v.trim());
 
         toggleProviderBox();
         toggleAutoPolicyRow();
@@ -1842,6 +1903,7 @@
         const hsTestBtn = document.getElementById('st-kbr-hs-test');
         if (hsTestBtn) {
             hsTestBtn.addEventListener('click', async () => {
+                syncHindsightInputs(s);
                 hsTestBtn.disabled = true;
                 hsTestBtn.textContent = '测试中...';
                 try {
@@ -1876,6 +1938,7 @@
         field('chat-kb-select').onchange = event => bind(event.target.value);
         field('unbind').onclick = () => bind('');
         field('new').onclick = () => {
+            syncHindsightInputs(s);
             form.hidden = false;
             feedback.textContent = '';
             field('new-cloud').checked = Boolean(s.hindsightUrl.trim());
@@ -1887,6 +1950,7 @@
             feedback.textContent = '';
         };
         field('sync').onclick = async () => {
+            syncHindsightInputs(s);
             field('sync').disabled = true;
             feedback.textContent = '同步中…';
             const result = await listHindsightBanks(s);
@@ -1913,9 +1977,13 @@
                 refreshStatusUI();
             }
         }
-        field('auto-now').onclick = () => runAction(field('auto-now'), feedback,
-            () => provisionScopedKbForChat({ ctx: getSTContext(), settings: s }));
+        field('auto-now').onclick = () => {
+            syncHindsightInputs(s);
+            return runAction(field('auto-now'), feedback,
+                () => provisionScopedKbForChat({ ctx: getSTContext(), settings: s }));
+        };
         field('create').onclick = async () => {
+            syncHindsightInputs(s);
             const { id, ok, message } = validateKbId(field('new-id').value);
             if (!ok) return feedback.textContent = message;
             if (s.kbCatalog.some(item => item.id === id)) return feedback.textContent = '此 ID 已存在，请从下拉框选择。';
@@ -1934,15 +2002,24 @@
         };
 
         const status = field('scoped-status');
-        field('scoped-fetch').onclick = () => runAction(field('scoped-fetch'), status, async () => {
-            const result = await listHindsightScopedKeys(s);
-            if (result.ok) cloudKeys = result.keys;
-            return result;
-        });
+        field('scoped-fetch').onclick = () => {
+            syncHindsightInputs(s);
+            return runAction(field('scoped-fetch'), status, async () => {
+                const result = await listHindsightScopedKeys(s);
+                if (result.ok) cloudKeys = result.keys;
+                return result;
+            });
+        };
         field('scoped-rotate').onclick = () => {
+            syncHindsightInputs(s);
             const id = getEffectiveKbId(s);
             const label = s.kbCatalog.find(item => item.id === id)?.name;
-            return runAction(field('scoped-rotate'), status, () => rotateHindsightScopedKey(id, label, s));
+            return runAction(field('scoped-rotate'), status, async () => {
+                if (!s.hindsightApiKey) return { ok: false, message: '请先填写 Hindsight 地址和主密钥。' };
+                const bank = await createHindsightBank(id, label, s);
+                if (!bank.ok) return bank;
+                return rotateHindsightScopedKey(id, label, s);
+            });
         };
         field('scoped-list').onclick = event => {
             const button = event.target.closest('.st-kbr-revoke');

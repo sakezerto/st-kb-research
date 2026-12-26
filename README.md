@@ -55,6 +55,14 @@ https://github.com/sakezerto/st-kb-research
 
 ## 服务端代理更新说明
 
-使用酒馆代理时，请将仓库的 `server-plugin/index.js` 和 `server-plugin/package.json` 一并复制到 `SillyTavern/plugins/st-kb-research-proxy/`，确认 `config.yaml` 中已设置 `enableServerPlugins: true`，重启酒馆后勾选代理。请使用 v1.9.0 代理，以支持列表同步（GET）、创建（PUT）和无请求体撤销（DELETE）。直连或纯本地使用无需安装代理。
+**首次安装或从旧版升级到 v1.9.1 时，只需手动操作这一次。** 直连或纯本地使用无需安装代理。
+
+1. 将仓库里的 `server-plugin/index.js` 和 `server-plugin/package.json` 复制到 `SillyTavern/plugins/st-kb-research-proxy/`，覆盖同名文件即可。
+2. 确认酒馆 `config.yaml` 已设置 `enableServerPlugins: true`，重启酒馆或容器一次，勾选「通过酒馆服务端代理转发 Hindsight」。
+3. **以后在酒馆网页点「更新扩展」即可。** 保持扩展目录名为 `st-kb-research`。下一次代理请求会按文件路径和修改时间自动加载更新后的 `server-plugin/handler.js`，无需再复制文件或重启容器。
+
+可通过 `GET /api/plugins/st-kb-research-proxy/ping` 查看当前版本和来源。`source` 为 `extension` 表示正在使用扩展里的处理器，`local` 表示使用插件目录里的副本，`builtin` 表示使用内置兜底。若扩展文件损坏，修复后修改时间发生变化即可自动恢复。
+
+多用户酒馆请注意，加载器会查找各用户扩展目录，并以酒馆进程的权限执行找到的处理器。仅在信任扩展来源及所有能写入这些目录的用户时启用。
 
 在仓库根目录运行 `node test.mjs` 可执行离线测试，无需 API Key。
