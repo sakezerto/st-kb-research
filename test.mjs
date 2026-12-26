@@ -25,7 +25,7 @@ beforeEach(() => {
     install('fetch', async () => { throw Error('Unexpected network request'); });
 });
 afterEach(() => {
-    for (const name of ['localStorage', 'SillyTavern', 'fetch', 'window', 'document', 'Option', 'StKbResearch', 'stKbResearchInterceptor']) {
+    for (const name of ['navigator', 'toastr', 'localStorage', 'SillyTavern', 'fetch', 'window', 'document', 'Option', 'StKbResearch', 'stKbResearchInterceptor']) {
         if (originals[name]) Object.defineProperty(globalThis, name, originals[name]);
         else delete globalThis[name];
     }
@@ -184,14 +184,14 @@ test('服务端代理白名单、默认方法、请求体与响应头', async ()
     await proxy.init({ get() {}, post(path, handler) { if (path === '/hindsight') route = handler; } });
     const calls = [];
     install('fetch', async (...args) => { calls.push(args); return json({}, 201); });
-    async function send(method, url = banks) {
+    async function send(method, url = banks, payload) {
         const headers = {};
         const res = {
             setHeader(key, value) { headers[key] = value; },
             status(code) { this.code = code; return this; },
             json() {}, send() {},
         };
-        await route({ body: { method, url, apiKey: ' test ', body: { name: 'a' } } }, res);
+        await route({ body: { method, url, apiKey: ' test ', body: arguments.length < 3 ? { name: 'a' } : payload } }, res);
         assert.equal(headers['X-ST-KBR-Proxy'], '1');
         return res.code;
     }
@@ -208,6 +208,12 @@ test('服务端代理白名单、默认方法、请求体与响应头', async ()
     assert.equal(await send('GET', 'file://localhost/path'), 400);
     for (const method of ['HEAD', 'TRACE', 'CONNECT']) assert.equal(await send(method), 405);
     assert.equal(calls.length, 6);
+    for (const empty of [null, undefined]) {
+        await send('DELETE', scoped + '/id', empty);
+        const opts = calls.at(-1)[1];
+        assert.equal('body' in opts, false);
+        assert.equal('Content-Type' in opts.headers, false);
+    }
 });
 
 test('判定模型改写查询后仍按发起时的知识库查找', async () => {
@@ -245,7 +251,7 @@ test('清洗楼层、跳过系统消息和过滤无关结果', async () => {
     assert.equal(await filter('相关摘要', '作品背景[1]'), '作品背景');
 });
 
-test('面板新建、手动同步、切换对话、清空、解绑和延迟召回', async () => {
+function mountPanel() {
     const events = {};
     const prompts = [];
     ctx.eventTypes = { CHAT_CHANGED: 'change' };
@@ -271,6 +277,11 @@ test('面板新建、手动同步、切换对话、清空、解绑和延迟召�
     const require = createRequire(import.meta.url);
     delete require.cache[require.resolve('./index.js')];
     const ui = require('./index.js');
+    return { ui, events, field, prompts };
+}
+
+test('面板新建、手动同步、切换对话、清空、解绑和延迟召回', async () => {
+    const { ui, events, field, prompts } = mountPanel();
     const select = field('chat-kb-select');
     assert.equal(select.options[0].value, '');
     field('new').onclick();
@@ -320,4 +331,276 @@ test('面板新建、手动同步、切换对话、清空、解绑和延迟召�
     assert.deepEqual(ui.loadLocalKb(), []);
     field('unbind').onclick();
     assert.equal(ui.loadLocalKb()[0].summary, '公共资料');
+});
+
+const scoped = base + '/v1/api-keys/scoped';
+const parent = 'hsk_parent_private';
+const child = 'hsk_child_private';
+const cloud = () => Object.assign(s, { hindsightUrl: base, hindsightApiKey: parent, autoProvisionChatKb: true });
+const issued = { id: 'new', key: child, key_prefix: 'hsk_ch' };
+
+test('自动 ID 稳定、隔离对话并限制 slug 长度', () => {
+    for (const [name2, slug] of [['纯中文', 'chat'], ['../Ab !__ 23中文', 'ab_23'], ['X'.repeat(200), 'x'.repeat(24)]]) {
+        const chat = { name2, chatId: 'hello' };
+        const id = kb.generateAutoKbId(chat);
+        assert.equal(id, `st_${slug}_4f9f2cab`);
+        assert.ok(kb.validateKbId(id).ok);
+        assert.equal(kb.generateAutoKbId(chat), id);
+        assert.notEqual(kb.generateAutoKbId({ ...chat, chatId: '另一场' }), id);
+    }
+    assert.match(kb.generateAutoKbId({}), /^st_chat_[a-f0-9]{8}$/);
+});
+
+test('签发兼容七种明文字段，限制名称、天数与 Bank，缺失明文不覆盖缓存', async () => {
+    cloud();
+    for (const [i, field] of ['key', 'api_key', 'secret', 'token', 'raw_key', 'data.key', 'data.api_key'].entries()) {
+        s.scopedKeyExpireDays = [-2, 0, 1, 6.9, 800, undefined, 365][i];
+        let call;
+        const res = await kb.createHindsightScopedKey('bank', '甲'.repeat(300), s, async (url, opts) => {
+            call = { url, opts };
+            const data = field.startsWith('data.') ? { data: { [field.slice(5)]: child } } : { [field]: child };
+            return json({ key_id: 'new', key_prefix: 'hsk_ch', ...data });
+        });
+        assert.equal(call.url, scoped);
+        assert.equal(call.opts.method, 'POST');
+        assert.equal(call.opts.headers.Authorization, `Bearer ${parent}`);
+        const body = JSON.parse(call.opts.body);
+        assert.equal(body.name.length, 255);
+        assert.equal(body.expires_in_days, [1, 1, 1, 6, 365, 365, 365][i]);
+        assert.deepEqual(body.allowed_bank_ids, ['bank']);
+        assert.deepEqual(body.metadata, { source: 'st-kb-research', bank_id: 'bank', chat_key: 'A' });
+        assert.equal(res.keyInfo.apiKey, child);
+        assert.equal(res.keyInfo.keyId, 'new');
+        assert.equal(s.hindsightScopedKeys.bank, res.keyInfo);
+        assert.match(res.message, /hsk_ch/);
+        assert.ok(!res.message.includes(child));
+    }
+    const prev = s.hindsightScopedKeys.bank;
+    for (const data of [{}, { ...issued, allowed_bank_ids: ['other'] }]) {
+        assert.equal((await kb.createHindsightScopedKey('bank', '', s, async () => json(data))).ok, false);
+        assert.equal(s.hindsightScopedKeys.bank, prev);
+    }
+});
+
+test('管理面使用主密钥，三种列表、先签后撤、编码 ID、无 body、撤销失败保留新密钥', async () => {
+    cloud();
+    s.hindsightScopedKeys.bank = { apiKey: child, keyId: 'old/a b' };
+    const calls = [];
+    let rows = [{ id: 'old/a b' }];
+    const mock = async (url, opts) => {
+        calls.push({ url, ...opts, cached: s.hindsightScopedKeys.bank?.keyId });
+        if (url === banks) return json([]);
+        if (opts.method === 'DELETE') return new Response(null, { status: 204 });
+        return json(opts.method === 'GET' ? rows : issued);
+    };
+    await kb.listHindsightBanks(s, mock);
+    await kb.createHindsightBank('bank', '', s, mock);
+    const items = rows;
+    for (rows of [items, { keys: items }, { items }]) {
+        assert.deepEqual((await kb.listHindsightScopedKeys(s, mock)).keys, items);
+        assert.equal(calls.at(-1).url, scoped);
+        assert.equal(calls.at(-1).method, 'GET');
+    }
+    assert.ok((await kb.rotateHindsightScopedKey('bank', '', s, mock)).ok);
+    assert.deepEqual(calls.slice(-2).map(c => [c.method, c.cached]), [['POST', 'old/a b'], ['DELETE', 'new']]);
+    assert.equal(calls.at(-1).url, scoped + '/old%2Fa%20b');
+    assert.ok(!('body' in calls.at(-1)));
+    assert.ok(calls.every(c => c.headers.Authorization === `Bearer ${parent}`));
+    const rotated = await kb.rotateHindsightScopedKey('bank', '', s, async (_, opts) =>
+        opts.method === 'POST' ? json({ ...issued, id: 'newer' }) : json({}, 500));
+    assert.ok(rotated.warning);
+    assert.equal(s.hindsightScopedKeys.bank.keyId, 'newer');
+    await kb.revokeHindsightScopedKey('newer', s, mock);
+    assert.deepEqual(s.hindsightScopedKeys, {});
+});
+
+test('召回、沉淀和连接测试按有效期、范围和开关选择密钥，错误回显不泄密', async () => {
+    cloud();
+    for (const [sub, expected] of [[undefined, parent], [{}, child], [{ allowedBankIds: ['bank'] }, child],
+        [{ allowedBankIds: ['else'] }, parent], [{ apiKey: ' ' }, parent], [{ expiresAt: Date.now() - 1 }, parent],
+        [{ expiresAt: Date.now() + 30000 }, parent], [{ expiresAt: new Date(Date.now() + 120000).toISOString() }, child],
+        [{ disabled: true }, parent]]) {
+        s.useScopedKeys = !sub?.disabled;
+        s.hindsightScopedKeys.bank = sub && { apiKey: child, keyPrefix: 'hsk_ch', ...sub };
+        const calls = [];
+        const mock = async (_, opts) => {
+            calls.push(opts.headers.Authorization);
+            return calls.length === 4 ? json({ detail: child + parent }, 403) : json({});
+        };
+        await kb.queryHindsight('q', s, mock, 'bank');
+        await kb.retainToHindsight('q', 'a', s, mock, 'bank');
+        for (const ok of [true, false]) {
+            const result = await kb.testHindsightConnection(s, mock, 'bank');
+            assert.equal(result.ok, ok);
+            assert.match(result.message, expected === child ? /bank.*范围子密钥 hsk_ch/ : /bank.*主密钥/);
+            assert.doesNotMatch(result.message, /private/);
+        }
+        assert.deepEqual(calls, Array(4).fill('Bearer ' + expected));
+    }
+});
+
+test('建库签发复用同一 Promise，聊天只保存 ID，调试快照过滤输入与响应回显', async () => {
+    cloud();
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+        calls.push([url, opts.method]);
+        return json(url === scoped ? issued : {});
+    };
+    const id = kb.generateAutoKbId(ctx);
+    const pending = kb.provisionScopedKbForChat({ ctx, settings: s, fetchImpl });
+    assert.equal(kb.provisionScopedKbForChat({ ctx, settings: s, fetchImpl }), pending);
+    assert.ok((await pending).ok);
+    assert.deepEqual(calls, [[banks + '/' + id, 'PUT'], [scoped, 'POST']]);
+    assert.deepEqual(ctx.chatMetadata, { [mod]: { boundKbId: id } });
+    await kb.resolveResearchForMessage(parent, { settings: s, fetchImpl: async () => json({ results: [{ text: child }] }) });
+    assert.equal(kb.runtime.lastDebug.authMode, 'scoped_key');
+    assert.doesNotMatch(JSON.stringify(kb.runtime.lastDebug), /private/);
+});
+
+test('云端建库失败或签发 403 保留原绑定，仅成功建库时保留目录项', async () => {
+    cloud();
+    kb.setChatBoundKbId('old');
+    for (const failBank of [true, false]) {
+        const res = await kb.provisionScopedKbForChat({ ctx, settings: s, kbId: 'new',
+            fetchImpl: async url => json({}, failBank || url === scoped ? 403 : 201) });
+        assert.equal(res.ok, false);
+        if (!failBank) assert.match(res.message, /已创建.*允许创建范围子密钥/);
+        assert.equal(kb.getEffectiveKbId(), 'old');
+        assert.equal(s.kbCatalog.some(k => k.id === 'new'), !failBank);
+    }
+});
+
+test('切走后只写原对话设置，不修改新对话元数据', async () => {
+    cloud();
+    const pending = kb.provisionScopedKbForChat({ ctx, settings: s, kbId: 'first', fetchImpl: async () => json(issued) });
+    ctx.chatId = 'B';
+    ctx.chatMetadata = {};
+    kb.runtime.chatRevision++;
+    assert.ok((await pending).ok);
+    assert.deepEqual(s.chatKbBindings, { A: 'first' });
+    assert.deepEqual(ctx.chatMetadata, {});
+    assert.equal(kb.getEffectiveKbId(), 'global');
+});
+
+test('发送前自动签发并立即使用，显式解绑后保持默认，手动建库可恢复绑定', async () => {
+    cloud();
+    const calls = [];
+    install('fetch', async (url, opts) => {
+        calls.push([url, opts.headers.Authorization]);
+        return json(url === scoped ? issued : {});
+    });
+    const chat = [{ is_user: true, mes: '主题' }];
+    await kb.stKbResearchInterceptor(chat);
+    const id = kb.generateAutoKbId(ctx);
+    assert.equal(kb.getEffectiveKbId(), id);
+    assert.deepEqual(calls.at(-1), [banks + '/' + id + '/memories/recall', 'Bearer ' + child]);
+    kb.setChatBoundKbId('');
+    ctx.chatMetadata = {};
+    calls.length = 0;
+    await kb.stKbResearchInterceptor(chat);
+    assert.deepEqual(calls, [[banks + '/global/memories/recall', 'Bearer ' + parent]]);
+    await kb.provisionScopedKbForChat({ ctx, settings: s, kbId: 'manual', issueScopedKey: false });
+    assert.equal(kb.getEffectiveKbId(), 'manual');
+});
+
+test('面板联动、对话事件与发送并发、复制脱敏、云端列表转义与确认撤销', async () => {
+    cloud();
+    const { ui, events, field } = mountPanel();
+    field('new').onclick();
+    assert.equal(field('new-scoped').checked, true);
+    field('new-cloud').checked = false;
+    field('new-cloud').onchange();
+    assert.equal(field('new-scoped-row').hidden, true);
+    const calls = [];
+    install('fetch', async (url, opts) => {
+        calls.push(opts.method);
+        if (opts.method === 'GET') return json({ keys: [{ id: 'new', name: '<img>', allowed_bank_ids: ['A'] }] });
+        if (url === scoped) return json(issued);
+        return json({ results: [{ text: child }] });
+    });
+    events.change();
+    await ui.stKbResearchInterceptor([{ is_user: true, mes: parent }]);
+    assert.deepEqual(calls, ['PUT', 'POST', 'POST']);
+    assert.match(field('binding').textContent, /范围子密钥 hsk_ch/);
+    let copied;
+    install('navigator', { clipboard: { writeText: text => { copied = text; } } });
+    await field('copy-debug').onclick();
+    assert.doesNotMatch(copied, /private/);
+    await field('scoped-fetch').onclick();
+    assert.match(field('scoped-list').innerHTML, /&lt;img&gt;/);
+    const click = () => field('scoped-list').onclick({ target: { closest: () => ({ dataset: { id: 'new' } }) } });
+    window.confirm = () => false;
+    await click();
+    assert.equal(calls.at(-1), 'GET');
+    window.confirm = () => true;
+    await click();
+    assert.equal(calls.at(-1), 'DELETE');
+    assert.match(field('binding').textContent, /主密钥/);
+    assert.match(field('scoped-list').innerHTML, /已撤销/);
+    field('unbind').onclick();
+    calls.length = 0;
+    events.change();
+    assert.deepEqual(calls, []);
+});
+
+test('自动签发失败时警告并继续召回默认库，quiet 不建库', async () => {
+    cloud();
+    const calls = [];
+    const warnings = [];
+    install('toastr', { warning: message => warnings.push(message) });
+    install('fetch', async url => {
+        calls.push(url);
+        return json({}, url === scoped ? 403 : 200);
+    });
+    const chat = [{ is_user: true, mes: '主题' }];
+    await kb.stKbResearchInterceptor(chat, 0, null, 'quiet');
+    assert.deepEqual(calls, []);
+    await kb.stKbResearchInterceptor(chat);
+    assert.match(warnings[0], /允许创建范围子密钥/);
+    assert.equal(calls.at(-1), banks + '/global/memories/recall');
+    assert.equal(kb.getChatBoundKbId(), '');
+});
+
+test('代理封装按管理面和数据面选密钥，撤销省略请求体', async () => {
+    cloud();
+    s.hindsightUseServerProxy = true;
+    s.hindsightScopedKeys.bank = { keyId: 'new', apiKey: child };
+    const calls = [];
+    const mock = async (_, opts) => {
+        calls.push(JSON.parse(opts.body));
+        return json({});
+    };
+    await kb.queryHindsight('q', s, mock, 'bank');
+    await kb.revokeHindsightScopedKey('new', s, mock);
+    assert.equal(calls[0].apiKey, child);
+    assert.deepEqual(calls[1], { url: scoped + '/new', method: 'DELETE', apiKey: parent });
+});
+
+test('一键建库期间切走，返回原对话时同步旧的跟随默认标记', async () => {
+    cloud();
+    s.autoProvisionChatKb = false;
+    const { ui, field, events } = mountPanel();
+    ui.setChatBoundKbId('');
+    const original = ctx.chatMetadata;
+    install('fetch', async () => json(issued));
+    const pending = field('auto-now').onclick();
+    ctx.chatId = 'B';
+    ctx.chatMetadata = {};
+    events.change();
+    await pending;
+    assert.deepEqual(ctx.chatMetadata, {});
+    assert.deepEqual(original[mod], { boundKbId: '' });
+    ctx.chatId = 'A';
+    ctx.chatMetadata = original;
+    events.change();
+    assert.deepEqual(original[mod], { boundKbId: ui.generateAutoKbId(ctx) });
+});
+
+test('自动建库期间手动解绑，迟到的结果不覆盖用户选择', async () => {
+    cloud();
+    const pending = kb.provisionScopedKbForChat({ ctx, settings: s, fetchImpl: async () => json(issued) });
+    kb.setChatBoundKbId('');
+    assert.equal((await pending).ok, false);
+    assert.equal(kb.getEffectiveKbId(), 'global');
+    assert.deepEqual(ctx.chatMetadata[mod], { boundKbId: '' });
 });

@@ -10,7 +10,7 @@
 const ALLOWED_HOST_RE = /^(?:api\.hindsight\.vectorize\.io|localhost|127\.0\.0\.1)$/i;
 
 const info = {
-    version: '1.8.0',
+    version: '1.9.0',
     id: 'st-kb-research-proxy',
     name: 'ST KB Research Hindsight Proxy',
     description: 'Forward Hindsight API requests server-side to bypass browser CORS restrictions.',
@@ -42,14 +42,15 @@ async function init(router) {
                 return res.status(403).json({ error: `Host not allowed: ${parsed.hostname}` });
             }
 
-            const headers = { 'Content-Type': 'application/json' };
+            const hasBody = body != null && !['GET', 'HEAD'].includes(method);
+            const headers = hasBody ? { 'Content-Type': 'application/json' } : {};
             if (apiKey) headers.Authorization = `Bearer ${String(apiKey).trim()}`;
 
             const upstream = await fetch(url, {
                 method,
                 redirect: 'error',
                 headers,
-                ...(['GET', 'HEAD'].includes(method) ? {} : { body: JSON.stringify(body || {}) }),
+                ...(hasBody ? { body: JSON.stringify(body) } : {}),
             });
             const text = await upstream.text();
             res.status(upstream.status);

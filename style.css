@@ -134,3 +134,20 @@
     opacity: 0.9;
 }
 
+
+.st-kbr-settings summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+#st-kbr-scoped-days {
+    width: 95px;
+}
+
+#st-kbr-new-scoped-row[hidden] {
+    display: none;
+}
+
+#st-kbr-scoped-list {
+    overflow-wrap: anywhere;
+}

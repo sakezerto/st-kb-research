@@ -34,6 +34,10 @@
         kbCatalog: [],
         chatKbBindings: {},
         hindsightApiKey: '',
+        autoProvisionChatKb: false,
+        scopedKeyExpireDays: 365,
+        useScopedKeys: true,
+        hindsightScopedKeys: {},
         hindsightUseServerProxy: false,
         autoSaveToKb: true,
         kbTtlDays: 30,
@@ -128,7 +132,7 @@
     function notify(level, msg, title = 'ST KB Research') {
         try {
             if (typeof toastr !== 'undefined' && typeof toastr[level] === 'function') {
-                toastr[level](msg, title, { timeOut: 3500 });
+                toastr[level](msg, title, { timeOut: 3500, escapeHtml: true });
                 return;
             }
         } catch {
@@ -320,9 +324,96 @@
         return String(ctx?.getCurrentChatId?.() || ctx?.chatId || '');
     }
 
+    function generateAutoKbId(ctx) {
+        const key = getCurrentChatKey(ctx);
+        const slug = (String(ctx?.name2 || key).match(/[a-zA-Z0-9]+/g) || []).join('_')
+            .toLowerCase().slice(0, 24).replace(/_$/, '') || 'chat';
+        let hash = 0x811c9dc5;
+        for (const byte of new TextEncoder().encode(key || `${Date.now()}-${Math.random()}`)) {
+            hash = Math.imul(hash ^ byte, 0x01000193);
+        }
+        return `st_${slug}_${(hash >>> 0).toString(16).padStart(8, '0')}`;
+    }
+
+    const provisioning = new Map();
+    // 切走后不能写聊天文件。再次打开原对话时才同步旧元数据。
+    const pendingMetadata = new Map();
+
+    function provisionScopedKbForChat({ ctx = getSTContext(), settings = getSettings(), kbId, displayName,
+        issueScopedKey = true, fetchImpl = fetch, cloud } = {}) {
+        const key = getCurrentChatKey(ctx);
+        const revision = runtime.chatRevision;
+        const lock = key || ctx?.chatMetadata;
+        if (!lock) return Promise.resolve({ ok: false, message: '请先打开对话。' });
+        if (provisioning.has(lock)) return provisioning.get(lock);
+        const { ok, id, message } = validateKbId(kbId ?? generateAutoKbId(ctx));
+        if (!ok) return Promise.resolve({ ok, message });
+        const label = String(displayName || '').trim() || ctx?.name2 || id;
+        const originalBinding = key ? settings.chatKbBindings?.[key] : ctx.chatMetadata[MODULE_NAME]?.boundKbId;
+        const remote = cloud ?? Boolean(normalizeHindsightUrl(settings.hindsightUrl) && settings.hindsightApiKey?.trim());
+
+        async function run() {
+            let issued;
+            if (remote) {
+                const bank = await createHindsightBank(id, label, settings, fetchImpl);
+                if (!bank.ok) return bank;
+                if (issueScopedKey) {
+                    issued = await rotateHindsightScopedKey(id, label, settings, fetchImpl, { chat_key: key });
+                    if (!issued.ok) {
+                        return { ok: false, kbId: id, message: `Bank ${id} 已创建并保留在目录，原绑定未变。${issued.message}可从目录选择后重新签发。` };
+                    }
+                }
+            } else {
+                ensureKbInCatalog(id, { name: label, source: 'local' }, settings);
+            }
+            const current = getSTContext() || ctx;
+            const unchanged = revision === runtime.chatRevision && key === getCurrentChatKey(current)
+                && (key || current.chatMetadata === lock);
+            const binding = key ? settings.chatKbBindings?.[key] : lock[MODULE_NAME]?.boundKbId;
+            if (binding !== originalBinding || (!unchanged && !key)) {
+                saveSettings();
+                return { ok: false, kbId: id, message: '对话或绑定已变化，已保留新库，请手动选择。' };
+            }
+            if (unchanged) {
+                setChatBoundKbId(id, ctx, settings);
+            } else {
+                settings.chatKbBindings = { ...settings.chatKbBindings, [key]: id };
+                pendingMetadata.set(key, id);
+                saveSettings();
+            }
+            return { ok: true, kbId: id, warning: issued?.warning,
+                message: `已为原对话绑定${remote ? '' : '本地库 '}${id}。${issued?.message || ''}` };
+        }
+        const pending = run().finally(() => provisioning.delete(lock));
+        provisioning.set(lock, pending);
+        return pending;
+    }
+
+    function shouldProvision(ctx, s) {
+        const key = getCurrentChatKey(ctx);
+        // 空字符串表示用户明确选择跟随默认，缺失才是从未绑定。
+        return s.enabled && s.autoProvisionChatKb && s.kbBackend === 'hindsight_first'
+            && normalizeHindsightUrl(s.hindsightUrl) && s.hindsightApiKey?.trim()
+            && (key || ctx?.chatMetadata) && !getChatBoundKbId(ctx, s)
+            && ctx?.chatMetadata?.[MODULE_NAME]?.boundKbId !== '' && (!key || s.chatKbBindings?.[key] !== '');
+    }
+
+    async function autoProvision(ctx, settings) {
+        try {
+            const joining = provisioning.has(getCurrentChatKey(ctx) || ctx.chatMetadata);
+            const result = await provisionScopedKbForChat({ ctx, settings });
+            if (!joining && (!result.ok || result.warning)) notify('warning', result.message);
+        } catch {
+            notify('warning', '自动建库失败，继续使用当前知识库。');
+        }
+        refreshStatusUI();
+    }
+
     function getChatBoundKbId(ctx = getSTContext(), settings = getSettings()) {
         const native = ctx?.chatMetadata?.[MODULE_NAME]?.boundKbId;
         const key = getCurrentChatKey(ctx);
+        const pending = pendingMetadata.get(key);
+        if (pending && pending === settings.chatKbBindings?.[key]) return pending;
         return normalizeKbId(native ?? (key && settings.chatKbBindings?.[key]));
     }
 
@@ -337,12 +428,12 @@
         ensureKbInCatalog(defaultKbId(settings), {}, settings);
         ensureKbInCatalog(id, {}, settings);
         if (key) {
+            pendingMetadata.delete(key);
             const bindings = { ...settings.chatKbBindings, [key]: id };
-            if (!id) delete bindings[key];
             settings.chatKbBindings = bindings;
         }
         if (ctx.chatMetadata) {
-            ctx.chatMetadata[MODULE_NAME] = { ...ctx.chatMetadata[MODULE_NAME], boundKbId: id };
+            ctx.chatMetadata[MODULE_NAME] = { boundKbId: id };
             const save = ctx.saveMetadata || ctx.saveMetadataDebounced;
             const warn = () => notify('warning', '对话元数据保存失败，已尝试通过扩展设置保存绑定。');
             try {
@@ -493,9 +584,9 @@
         return base;
     }
 
-    async function requestHindsight(method, endpoint, payloadObj, settings, fetchImpl = fetch) {
-        const apiKey = String(settings.hindsightApiKey || '').trim();
-        const body = ['GET', 'HEAD'].includes(method) ? undefined : payloadObj;
+    async function requestHindsight(method, endpoint, payloadObj, settings, fetchImpl = fetch, options = {}) {
+        const apiKey = String(options.apiKeyOverride ?? settings.hindsightApiKey ?? '').trim();
+        const body = payloadObj == null || ['GET', 'HEAD'].includes(method) ? undefined : payloadObj;
         if (settings.hindsightUseServerProxy) {
             const ctx = getSTContext();
             const headers = typeof ctx?.getRequestHeaders === 'function'
@@ -507,7 +598,7 @@
                 body: JSON.stringify({ url: endpoint, apiKey, method, body }),
             });
         }
-        const headers = { 'Content-Type': 'application/json' };
+        const headers = body == null ? {} : { 'Content-Type': 'application/json' };
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
         return fetchImpl(endpoint, {
             method,
@@ -516,8 +607,12 @@
         });
     }
 
-    function postHindsight(endpoint, payloadObj, settings, fetchImpl) {
-        return requestHindsight('POST', endpoint, payloadObj, settings, fetchImpl);
+    function postHindsight(endpoint, payloadObj, settings, fetchImpl, auth) {
+        return requestHindsight('POST', endpoint, payloadObj, settings, fetchImpl, { apiKeyOverride: auth?.apiKey });
+    }
+
+    function requestHindsightAdmin(method, endpoint, payload, settings, fetchImpl) {
+        return requestHindsight(method, endpoint, payload, settings, fetchImpl, { apiKeyOverride: settings.hindsightApiKey });
     }
 
     function isLegacyProxy(resp, settings) {
@@ -537,7 +632,7 @@
         const base = normalizeHindsightUrl(settings.hindsightUrl);
         if (!base) return { ok: false, message: '请先填写 Hindsight 地址' };
         try {
-            const resp = await requestHindsight('GET', base + '/v1/default/banks', undefined, settings, fetchImpl);
+            const resp = await requestHindsightAdmin('GET', base + '/v1/default/banks', undefined, settings, fetchImpl);
             if (isLegacyProxy(resp, settings)) return bankFailure(settings);
             if (!resp.ok) return bankFailure(settings, resp.status);
             const data = await resp.json();
@@ -566,9 +661,9 @@
         const endpoint = base + '/v1/default/banks';
         const name = String(displayName || '').trim() || id;
         try {
-            let resp = await requestHindsight('PUT', endpoint + '/' + encodeURIComponent(id), { name }, settings, fetchImpl);
+            let resp = await requestHindsightAdmin('PUT', endpoint + '/' + encodeURIComponent(id), { name }, settings, fetchImpl);
             if ([404, 405].includes(resp.status)) {
-                resp = await postHindsight(endpoint, { bank_id: id, name }, settings, fetchImpl);
+                resp = await requestHindsightAdmin('POST', endpoint, { bank_id: id, name }, settings, fetchImpl);
             } else if (isLegacyProxy(resp, settings)) {
                 return bankFailure(settings);
             }
@@ -579,6 +674,118 @@
         } catch {
             return bankFailure(settings);
         }
+    }
+
+    function scopedDays(value) {
+        const n = Number(value ?? 365);
+        return Number.isFinite(n) ? Math.max(1, Math.min(365, Math.trunc(n))) : 365;
+    }
+
+    function expiresSoon(value) {
+        return value != null && value !== '' && !(new Date(value).getTime() > Date.now() + 60_000);
+    }
+
+    function resolveHindsightDataAuth(kbId, settings) {
+        const sub = settings.hindsightScopedKeys?.[kbId];
+        if (settings.useScopedKeys !== false && typeof sub?.apiKey === 'string' && sub.apiKey.trim() && !expiresSoon(sub.expiresAt)
+            && (sub.allowedBankIds == null || (Array.isArray(sub.allowedBankIds) && sub.allowedBankIds.includes(kbId)))) {
+            return { apiKey: sub.apiKey, mode: 'scoped_key', keyId: sub.keyId, keyPrefix: sub.keyPrefix };
+        }
+        return { apiKey: settings.hindsightApiKey, mode: 'parent_key', keyId: '', keyPrefix: '' };
+    }
+
+    function authLabel(auth) {
+        const prefix = String(auth.keyPrefix || '').slice(0, 12);
+        return auth.mode === 'scoped_key' ? `🔑 范围子密钥 ${prefix.includes(auth.apiKey) ? '' : prefix}…` : '使用主密钥';
+    }
+
+    async function scopedRequest(method, settings, fetchImpl, body, suffix = '') {
+        const base = normalizeHindsightUrl(settings.hindsightUrl);
+        if (!base || !settings.hindsightApiKey?.trim()) return { ok: false, message: '请先填写 Hindsight 地址和主密钥。' };
+        try {
+            const resp = await requestHindsightAdmin(method, base + '/v1/api-keys/scoped' + suffix, body, settings, fetchImpl);
+            if (method === 'POST' && resp.status === 403) {
+                return { ok: false, message: '主密钥缺少创建范围子密钥权限（403），请在 Hindsight 控制台勾选「允许创建范围子密钥」。' };
+            }
+            if (isLegacyProxy(resp, settings)) return bankFailure(settings);
+            if (!resp.ok) return bankFailure(settings, resp.status);
+            return { ok: true, data: method === 'DELETE' ? null : await resp.json() };
+        } catch {
+            return bankFailure(settings);
+        }
+    }
+
+    async function createHindsightScopedKey(bankId, displayName, settings, fetchImpl = fetch, meta = {}) {
+        const { ok, id, message } = validateKbId(bankId);
+        if (!ok) return { ok, message };
+        const name = Array.from(`ST - ${String(displayName || '').trim() || id} (${id})`).slice(0, 255).join('');
+        const days = scopedDays(settings.scopedKeyExpireDays);
+        const result = await scopedRequest('POST', settings, fetchImpl, {
+            name, allowed_bank_ids: [id], expires_in_days: days,
+            metadata: { source: 'st-kb-research', bank_id: id, chat_key: meta.chat_key ?? meta.chatKey ?? getCurrentChatKey() },
+        });
+        if (!result.ok) return result;
+        const data = result.data || {};
+        const raw = data.key || data.api_key || data.secret || data.token || data.raw_key || data.data?.key || data.data?.api_key;
+        if (typeof raw !== 'string' || !raw.trim()) return { ok: false, message: '签发响应缺少明文子密钥，请检查云端列表并撤销未保存的密钥。' };
+        const row = { ...data, ...data.data };
+        const allowed = row.allowed_bank_ids ?? [id];
+        if (!Array.isArray(allowed) || allowed.length !== 1 || allowed[0] !== id) {
+            return { ok: false, message: '返回的子密钥范围与目标库不符，请在云端撤销。' };
+        }
+        if (expiresSoon(row.expires_at)) return { ok: false, message: '返回的密钥已过期或有效期不足，请检查云端记录。' };
+        const apiKey = raw.trim();
+        const prefix = String(row.key_prefix || '').slice(0, 12);
+        const keyInfo = {
+            keyId: String(row.id || row.key_id || ''),
+            keyPrefix: prefix.includes(apiKey) || prefix.includes(settings.hindsightApiKey.trim()) ? '' : prefix,
+            apiKey, name: row.name || name, allowedBankIds: allowed,
+            expiresAt: row.expires_at || new Date(Date.now() + days * 86400000).toISOString(),
+            createdAt: row.created_at || new Date().toISOString(),
+        };
+        cloudKeys = null;
+        settings.hindsightScopedKeys = { ...settings.hindsightScopedKeys, [id]: keyInfo };
+        saveSettings();
+        return { ok: true, keyInfo, message: `已签发范围子密钥 ${keyInfo.keyPrefix}…` };
+    }
+
+    async function listHindsightScopedKeys(settings, fetchImpl = fetch) {
+        const result = await scopedRequest('GET', settings, fetchImpl);
+        if (!result.ok) return result;
+        const { data } = result;
+        const keys = [data?.keys, data?.items, data].find(Array.isArray);
+        if (!keys || keys.some(k => !k || typeof k !== 'object' || (k.allowed_bank_ids != null && !Array.isArray(k.allowed_bank_ids)))) return bankFailure(settings);
+        const revoked = keys.filter(k => k.revoked_at).map(k => String(k.id || k.key_id || '')).filter(Boolean);
+        if (revoked.length) forgetScopedKeys(settings, revoked);
+        return { ok: true, keys, message: `云端共返回 ${keys.length} 条子密钥记录。` };
+    }
+
+    function forgetScopedKeys(settings, ids) {
+        for (const [bank, info] of Object.entries(settings.hindsightScopedKeys || {})) {
+            if (ids.includes(info?.keyId)) delete settings.hindsightScopedKeys[bank];
+        }
+        saveSettings();
+    }
+
+    async function revokeHindsightScopedKey(keyId, settings, fetchImpl = fetch) {
+        const id = String(keyId || '').trim();
+        if (!id || id === '.' || id === '..') return { ok: false, message: '无效的子密钥 ID。' };
+        const result = await scopedRequest('DELETE', settings, fetchImpl, undefined, '/' + encodeURIComponent(id));
+        if (!result.ok) return result;
+        forgetScopedKeys(settings, [id]);
+        return { ok: true, message: '已撤销范围子密钥。' };
+    }
+
+    async function rotateHindsightScopedKey(bankId, displayName, settings, fetchImpl = fetch, meta = {}) {
+        const old = settings.hindsightScopedKeys?.[normalizeKbId(bankId)];
+        const result = await createHindsightScopedKey(bankId, displayName, settings, fetchImpl, meta);
+        if (result.ok && (old?.keyId || old?.apiKey)) {
+            if (!old.keyId || old.keyId === result.keyInfo.keyId || !(await revokeHindsightScopedKey(old.keyId, settings, fetchImpl)).ok) {
+                result.warning = true;
+                result.message += '，旧密钥未撤销，请在云端列表中检查。';
+            }
+        }
+        return result;
     }
 
     async function queryHindsight(query, settings, fetchImpl = fetch, kbId = getEffectiveKbId(settings)) {
@@ -592,7 +799,7 @@
                 query: String(query || '').slice(0, 300),
                 budget: 'low',
                 max_tokens: Math.min(800, Number(settings.maxInjectChars) || 600),
-            }, settings, fetchImpl);
+            }, settings, fetchImpl, resolveHindsightDataAuth(kbId, settings));
             if (!resp.ok) return null;
             const data = await resp.json();
             const items = Array.isArray(data?.results) ? data.results : (Array.isArray(data?.memories) ? data.memories : []);
@@ -602,7 +809,7 @@
             if (!texts.length) return null;
             return stripUrlsAndCitations(texts.join('\n'), settings.maxInjectChars);
         } catch (e) {
-            console.warn('[ST KB Research] Hindsight recall 失败，自动回退本地知识库:', e);
+            console.warn('[ST KB Research] Hindsight recall 失败，自动回退本地知识库');
             return null;
         }
     }
@@ -627,11 +834,11 @@
         ];
         for (const endpoint of endpoints) {
             try {
-                const resp = await postHindsight(endpoint, payloadObj, settings, fetchImpl);
+                const resp = await postHindsight(endpoint, payloadObj, settings, fetchImpl, resolveHindsightDataAuth(kbId, settings));
                 if (resp.ok) return true;
                 if (resp.status !== 404 && resp.status !== 405) return false;
             } catch (e) {
-                console.warn('[ST KB Research] Hindsight retain 失败:', e);
+                console.warn('[ST KB Research] Hindsight retain 失败');
                 return false;
             }
         }
@@ -640,36 +847,20 @@
 
     async function testHindsightConnection(settings, fetchImpl = fetch, kbId = getEffectiveKbId(settings)) {
         const base = normalizeHindsightUrl(settings.hindsightUrl);
-        if (!base) return { ok: false, message: '请先填写 Hindsight 地址（Cloud 填 https://api.hindsight.vectorize.io）' };
-        const bankId = encodeURIComponent(kbId);
-        const endpoint = `${base}/v1/default/banks/${bankId}/memories/recall`;
+        const auth = resolveHindsightDataAuth(kbId, settings);
+        const report = (ok, text) => ({ ok, message: `${text}（Bank ${kbId}，${authLabel(auth)}）` });
+        if (!base) return report(false, '请先填写 Hindsight 地址');
+        const endpoint = `${base}/v1/default/banks/${encodeURIComponent(kbId)}/memories/recall`;
         try {
-            const resp = await postHindsight(endpoint, { query: 'ping', budget: 'low', max_tokens: 64 }, settings, fetchImpl);
-            const viaProxy = Boolean(resp.headers?.get?.('x-st-kbr-proxy'));
-            let detail = '';
-            try {
-                const txt = await resp.text();
-                if (txt) {
-                    try {
-                        const j = JSON.parse(txt);
-                        detail = j?.detail || j?.error || j?.message || txt.slice(0, 140);
-                    } catch {
-                        detail = txt.slice(0, 140);
-                    }
-                }
-            } catch {
-                // ignore
+            const resp = await postHindsight(endpoint, { query: 'ping', budget: 'low', max_tokens: 64 }, settings, fetchImpl, auth);
+            if (resp.ok) return report(true, '连接成功');
+            if ([401, 403].includes(resp.status)) return report(false, `鉴权失败 (HTTP ${resp.status})，请检查密钥权限`);
+            if (resp.status === 404 && settings.hindsightUseServerProxy && !resp.headers?.get?.('x-st-kbr-proxy')) {
+                return report(false, '未检测到酒馆服务端代理插件，请检查安装并重启酒馆');
             }
-            if (resp.ok) return { ok: true, message: `连接成功 (${base})` };
-            if (resp.status === 401 || resp.status === 403) {
-                return { ok: false, message: `鉴权失败 (HTTP ${resp.status})：${detail || '请检查 hsk_ 开头的 API Key'}` };
-            }
-            if (resp.status === 404 && settings.hindsightUseServerProxy && !viaProxy) {
-                return { ok: false, message: '未检测到酒馆服务端代理插件（请确认已重启酒馆容器、启用 enableServerPlugins，且 plugins/st-kb-research-proxy/ 下有 index.js）' };
-            }
-            return { ok: false, message: `Hindsight 返回 HTTP ${resp.status}${detail ? `：${detail}` : ''}` };
-        } catch (e) {
-            return { ok: false, message: `浏览器直连被 CORS 拦截（Hindsight Cloud 不允许浏览器跨域直连，请勾选服务端代理或使用反代/本地知识库）：${e?.message || e}` };
+            return report(false, `Hindsight 返回 HTTP ${resp.status}`);
+        } catch {
+            return report(false, '连接失败，请检查网络、服务端代理或 CORS 设置');
         }
     }
 
@@ -857,7 +1048,27 @@
         return { needSearch: true, query: last.slice(0, 60), purpose: '' };
     }
 
-    async function judgeSearchWithLiteAi(userQuery, priorTurns, charHint, settings, fetchImpl = fetch, debug = runtime.lastDebug) {
+    // 输入或上游回复也可能回显凭据。在写入调试快照前统一脱敏。
+    function redact(value, settings) {
+        if (typeof value !== 'string') return value;
+        const secrets = [settings.hindsightApiKey, settings.judgeApiKey, settings.searchApiKey, settings.llmApiKey,
+            ...Object.values(settings.hindsightScopedKeys || {}).map(k => k?.apiKey)];
+        for (const secret of secrets.filter(k => typeof k === 'string' && k.trim()).sort((a, b) => b.length - a.length)) {
+            value = value.replaceAll(secret.trim(), '[已隐藏]');
+        }
+        return value;
+    }
+
+    function debugWriter(target, settings) {
+        return new Proxy(target, {
+            set(obj, field, value) {
+                obj[field] = redact(value, settings);
+                return true;
+            },
+        });
+    }
+
+    async function judgeSearchWithLiteAi(userQuery, priorTurns, charHint, settings, fetchImpl = fetch, debug = debugWriter(runtime.lastDebug, settings)) {
         const base = normalizeBaseUrl(settings.judgeBaseUrl || settings.llmBaseUrl);
         const key = String(settings.judgeApiKey || settings.llmApiKey || '').trim();
         const model = String(settings.judgeModel || settings.llmModel || '').trim();
@@ -950,7 +1161,7 @@
         }
     }
 
-    async function distillRawSearchResult(query, purpose, rawResult, charHint, settings, fetchImpl = fetch, debug = runtime.lastDebug) {
+    async function distillRawSearchResult(query, purpose, rawResult, charHint, settings, fetchImpl = fetch, debug = debugWriter(runtime.lastDebug, settings)) {
         const cleaned = stripUrlsAndCitations(rawResult, settings.maxInjectChars);
         if (!cleaned || NO_INFO_RESULT_RE.test(cleaned)) return '';
         if (!settings.distillSearchResults || settings.searchProvider === 'llm') return cleaned;
@@ -1032,7 +1243,12 @@
         if (!query || explicitNo) return null;
 
         // 重置本次调试快照
-        const debug = runtime.lastDebug = {
+        const auth = resolveHindsightDataAuth(kbId, s);
+        runtime.lastDebug = {};
+        const debug = debugWriter(runtime.lastDebug, s);
+        Object.assign(debug, {
+            authMode: auth.mode,
+            keyPrefix: auth.keyPrefix || '',
             kbId,
             time: new Date().toLocaleTimeString(),
             userInput: query.slice(0, 200),
@@ -1044,7 +1260,7 @@
             searchRaw: '',
             distillRaw: '',
             injectedText: '',
-        };
+        });
 
         const wantWeb = armed || explicitWeb;
         const canQueryKb = s.autoQueryKb !== false || wantWeb || s.autoSearch;
@@ -1158,7 +1374,7 @@
         if (type === 'quiet') return;
 
         // regenerate / swipe 复用 3 分钟内的内存结果，不重复搜索
-        const kbId = getEffectiveKbId(s, ctx);
+        let kbId = getEffectiveKbId(s, ctx);
         const chatKey = getCurrentChatKey(ctx);
         const revision = runtime.chatRevision;
         const isCurrent = () => revision === runtime.chatRevision && chatKey === getCurrentChatKey() && kbId === getEffectiveKbId();
@@ -1182,6 +1398,16 @@
         }
         if (latestUserIdx < 0 || !latestUserRaw) return;
 
+        if (shouldProvision(ctx, s)) {
+            // 慢请求可在后台完成，避免无限等待云端建库。
+            let timer;
+            await Promise.race([autoProvision(ctx, s), new Promise(resolve => {
+                timer = setTimeout(resolve, 5000);
+            })]);
+            clearTimeout(timer);
+            if (revision !== runtime.chatRevision || chatKey !== getCurrentChatKey()) return;
+            kbId = getEffectiveKbId(s);
+        }
         const latestUser = await cleanFloorProse(latestUserRaw, { isUser: true, depth: 0 });
         const priorTurns = await collectRecentCleanTurns(list, latestUserIdx, s.judgeContextFloors);
         if (!isCurrent()) return;
@@ -1291,6 +1517,31 @@
         form.hidden = !draft;
     }
 
+    let cloudKeys = null;
+
+    function renderScopedList(s) {
+        const list = document.getElementById('st-kbr-scoped-list');
+        if (!list) return;
+        const local = Object.entries(s.hindsightScopedKeys || {}).map(([bank, key]) => ({
+            id: key.keyId, name: key.name, key_prefix: key.keyPrefix,
+            allowed_bank_ids: key.allowedBankIds || [bank], expires_at: key.expiresAt,
+        }));
+        const rows = cloudKeys ?? local;
+        list.innerHTML = rows.map(row => {
+            const id = row.id || row.key_id;
+            const expired = row.expires_at && new Date(row.expires_at).getTime() <= Date.now();
+            const state = row.revoked_at ? '已撤销' : expired ? '已过期' : expiresSoon(row.expires_at) ? '即将过期' : '有效';
+            const revoke = id && !row.revoked_at && !expired;
+            return `<div class="st-kbr-kb-item">
+                <div class="st-kbr-kb-head"><span>${escapeHtml(row.name || '未命名')} · ${state}</span>
+                    ${revoke ? `<button type="button" class="menu_button st-kbr-revoke" data-id="${escapeHtml(id)}">撤销</button>` : ''}
+                </div>
+                <div>${escapeHtml(redact(String(row.key_prefix || '').slice(0, 12), s))}… · Bank ${escapeHtml(row.allowed_bank_ids?.join(', ') || '未指定')}</div>
+                <div>到期时间 ${escapeHtml(row.expires_at || '未知')}</div>
+            </div>`;
+        }).join('') || '<div class="st-kbr-hint">暂无子密钥记录。</div>';
+    }
+
     function refreshStatusUI() {
         if (typeof document === 'undefined') return;
         const s = getSettings();
@@ -1298,6 +1549,7 @@
         const fallback = defaultKbId(s);
         const id = bound || fallback;
         switchEntryDraft(id);
+        renderScopedList(s);
         const previous = s.kbCatalog;
         ensureKbInCatalog(fallback, {}, s);
         ensureKbInCatalog(bound, {}, s);
@@ -1310,9 +1562,9 @@
                 select.add(new Option(label, item.id));
             }
             select.value = bound;
-            document.getElementById('st-kbr-binding').textContent = (bound ? '当前对话独立绑定：' : '跟随全局默认：') + id;
+            document.getElementById('st-kbr-binding').textContent = (bound ? '当前对话独立绑定：' : '跟随全局默认：') + id + `（${authLabel(resolveHindsightDataAuth(id, s))}）`;
             document.getElementById('st-kbr-local-title').textContent = '当前知识库 · 本地词条：' + id;
-            document.getElementById('st-kbr-unbind').disabled = !bound;
+            document.getElementById('st-kbr-unbind').disabled = !bound && !shouldProvision(getSTContext(), s);
         }
         const list = loadLocalKb(id);
         const box = document.getElementById('st-kbr-stats-box');
@@ -1407,7 +1659,10 @@
                             <select id="st-kbr-chat-kb-select" class="text_pole"></select>
                         </label>
                         <strong id="st-kbr-binding" aria-live="polite"></strong>
+                        <label class="st-kbr-check"><input id="st-kbr-auto-provision" type="checkbox">新对话自动创建专属记忆库 + 范围子密钥并绑定（需主密钥已开「允许创建范围子密钥」）</label>
+                        <label class="st-kbr-row">范围子密钥有效期（天，1~365）<input id="st-kbr-scoped-days" class="text_pole" type="number" min="1" max="365" step="1"></label>
                         <div class="st-kbr-actions">
+                            <button type="button" class="menu_button" id="st-kbr-auto-now">🔑 为当前对话一键建库并签发子密钥</button>
                             <button type="button" class="menu_button" id="st-kbr-new">＋ 新建知识库并绑定</button>
                             <button type="button" class="menu_button" id="st-kbr-sync">🔄 同步 Hindsight 列表</button>
                             <button type="button" class="menu_button" id="st-kbr-unbind">解绑（跟随默认）</button>
@@ -1416,6 +1671,7 @@
                             <label class="st-kbr-field">新知识库 ID（英文、数字、_、-，最多 64 位）<input id="st-kbr-new-id" class="text_pole" placeholder="konosuba_kb"></label>
                             <label class="st-kbr-field">备注名（可选）<input id="st-kbr-new-name" class="text_pole" placeholder="美好世界"></label>
                             <label class="st-kbr-check"><input id="st-kbr-new-cloud" type="checkbox">同时在 Hindsight 云端创建该 Bank</label>
+                            <label class="st-kbr-check" id="st-kbr-new-scoped-row"><input id="st-kbr-new-scoped" type="checkbox">同时签发该库范围子密钥（推荐）</label>
                             <div class="st-kbr-actions">
                                 <button type="button" class="menu_button" id="st-kbr-create">创建并绑定到当前对话</button>
                                 <button type="button" class="menu_button" id="st-kbr-cancel">取消</button>
@@ -1432,11 +1688,21 @@
                     </div>
                     <label class="st-kbr-field"><span>Hindsight 地址（Cloud 填 https://api.hindsight.vectorize.io）</span><input id="st-kbr-hs-url" class="text_pole" type="text" placeholder="https://api.hindsight.vectorize.io 或留空用本地库"></label>
                     <label class="st-kbr-field"><span>全局默认知识库 / Bank ID（未单独绑定对话时使用）</span><input id="st-kbr-hs-bank" class="text_pole" type="text" placeholder="如 konosuba_kb"></label>
-                    <label class="st-kbr-field"><span>Hindsight API Key（Cloud 填 hsk_ 开头密钥）</span><input id="st-kbr-hs-key" class="text_pole" type="password"></label>
+                    <label class="st-kbr-field"><span>Hindsight 主密钥（Cloud 填 hsk_ 开头密钥）</span><input id="st-kbr-hs-key" class="text_pole" type="password"></label>
                     <label class="st-kbr-check"><input id="st-kbr-hs-proxy" type="checkbox"><span>通过酒馆服务端代理转发 Hindsight（解决官方 Cloud 浏览器 CORS 拦截，需安装仓库内 server-plugin）</span></label>
                     <div class="st-kbr-actions">
                         <button id="st-kbr-hs-test" type="button" class="menu_button">测试 Hindsight 连接</button>
                     </div>
+                    <details class="st-kbr-box">
+                        <summary>🔑 管理 Hindsight 范围子密钥</summary>
+                        <label class="st-kbr-check"><input id="st-kbr-use-scoped" type="checkbox">优先使用当前库的有效范围子密钥</label>
+                        <div class="st-kbr-actions">
+                            <button type="button" class="menu_button" id="st-kbr-scoped-fetch">拉取云端子密钥列表</button>
+                            <button type="button" class="menu_button" id="st-kbr-scoped-rotate">为当前库签发 / 轮换子密钥</button>
+                        </div>
+                        <div id="st-kbr-scoped-status" role="status"></div>
+                        <div id="st-kbr-scoped-list" class="st-kbr-kb-list"></div>
+                    </details>
                     <label class="st-kbr-check"><input id="st-kbr-autosave" type="checkbox"><span>联网搜到新资料后自动沉淀进知识库</span></label>
 
                     <div class="st-kbr-section">联网搜索源（知识库未命中时才调用）</div>
@@ -1539,8 +1805,17 @@
         bindInput('st-kbr-judge-custom', 'judgeCustomPrompt');
         bindInput('st-kbr-max-chars', 'maxInjectChars', (v) => Math.max(150, Math.min(2000, Number(v) || 600)));
         bindInput('st-kbr-kb-backend', 'kbBackend');
-        bindInput('st-kbr-hs-url', 'hindsightUrl', (v) => v.trim());
+        const resetCloudList = () => {
+            cloudKeys = null;
+            refreshStatusUI();
+        };
+        bindInput('st-kbr-hs-url', 'hindsightUrl', (v) => v.trim(), resetCloudList);
         const field = key => document.getElementById('st-kbr-' + key);
+        bindCheck('st-kbr-auto-provision', 'autoProvisionChatKb', refreshStatusUI);
+        bindCheck('st-kbr-use-scoped', 'useScopedKeys', refreshStatusUI);
+        bindInput('st-kbr-scoped-days', 'scopedKeyExpireDays', scopedDays, () => {
+            field('scoped-days').value = s.scopedKeyExpireDays;
+        });
         const bank = field('hs-bank');
         bank.value = defaultKbId(s);
         bank.addEventListener('change', () => {
@@ -1552,7 +1827,7 @@
             } else notify('warning', result.message);
             bank.value = defaultKbId(s);
         });
-        bindInput('st-kbr-hs-key', 'hindsightApiKey', (v) => v.trim());
+        bindInput('st-kbr-hs-key', 'hindsightApiKey', (v) => v.trim(), resetCloudList);
         bindInput('st-kbr-provider', 'searchProvider', null, toggleProviderBox);
         bindInput('st-kbr-llm-url', 'llmBaseUrl', (v) => v.trim());
         bindInput('st-kbr-llm-key', 'llmApiKey', (v) => v.trim());
@@ -1582,7 +1857,7 @@
         const copyDbgBtn = document.getElementById('st-kbr-copy-debug');
         if (copyDbgBtn) {
             copyDbgBtn.addEventListener('click', async () => {
-                const txt = JSON.stringify(runtime.lastDebug, null, 2);
+                const txt = JSON.stringify(runtime.lastDebug, (_, value) => redact(value, s), 2);
                 try {
                     await navigator.clipboard.writeText(txt);
                     notify('info', '已复制上一次原始回复记录');
@@ -1604,6 +1879,7 @@
             form.hidden = false;
             feedback.textContent = '';
             field('new-cloud').checked = Boolean(s.hindsightUrl.trim());
+            syncScopedCheckbox();
             field('new-id').focus();
         };
         field('cancel').onclick = () => {
@@ -1618,31 +1894,69 @@
             feedback.textContent = result.message;
             refreshStatusUI();
         };
+        const syncScopedCheckbox = () => {
+            const cloud = field('new-cloud').checked;
+            field('new-scoped-row').hidden = !cloud;
+            field('new-scoped').checked = cloud;
+        };
+        field('new-cloud').onchange = syncScopedCheckbox;
+
+        async function runAction(button, output, action) {
+            button.disabled = true;
+            output.textContent = '处理中…';
+            try {
+                const result = await action();
+                output.textContent = result.message;
+                return result;
+            } finally {
+                button.disabled = false;
+                refreshStatusUI();
+            }
+        }
+        field('auto-now').onclick = () => runAction(field('auto-now'), feedback,
+            () => provisionScopedKbForChat({ ctx: getSTContext(), settings: s }));
         field('create').onclick = async () => {
             const { id, ok, message } = validateKbId(field('new-id').value);
             if (!ok) return feedback.textContent = message;
             if (s.kbCatalog.some(item => item.id === id)) return feedback.textContent = '此 ID 已存在，请从下拉框选择。';
-            const name = field('new-name').value.trim();
-            const key = getCurrentChatKey();
-            const revision = runtime.chatRevision;
-            if (!key && !getSTContext()?.chatMetadata) return feedback.textContent = '请先打开对话。';
-            if (field('new-cloud').checked) {
-                field('create').disabled = field('cancel').disabled = true;
-                feedback.textContent = '云端创建中…';
-                const result = await createHindsightBank(id, name, s);
-                field('create').disabled = field('cancel').disabled = false;
-                if (!result.ok) return feedback.textContent = result.message;
-            } else {
-                ensureKbInCatalog(id, { name, source: 'local' }, s);
+            const cloud = field('new-cloud').checked;
+            if (cloud && field('new-scoped').checked && !s.hindsightApiKey?.trim()) {
+                return feedback.textContent = '请填写主密钥，或取消勾选签发范围子密钥。';
             }
-            form.hidden = true;
-            field('new-id').value = field('new-name').value = '';
-            if (revision !== runtime.chatRevision || key !== getCurrentChatKey()) {
-                feedback.textContent = '已创建知识库，对话已切换，请手动选择绑定。';
-                refreshStatusUI();
-                return;
+            const result = await runAction(field('create'), feedback, () => provisionScopedKbForChat({
+                ctx: getSTContext(), settings: s, kbId: id, displayName: field('new-name').value.trim(),
+                cloud, issueScopedKey: cloud && field('new-scoped').checked,
+            }));
+            if (result.ok) {
+                form.hidden = true;
+                field('new-id').value = field('new-name').value = '';
             }
-            bind(id);
+        };
+
+        const status = field('scoped-status');
+        field('scoped-fetch').onclick = () => runAction(field('scoped-fetch'), status, async () => {
+            const result = await listHindsightScopedKeys(s);
+            if (result.ok) cloudKeys = result.keys;
+            return result;
+        });
+        field('scoped-rotate').onclick = () => {
+            const id = getEffectiveKbId(s);
+            const label = s.kbCatalog.find(item => item.id === id)?.name;
+            return runAction(field('scoped-rotate'), status, () => rotateHindsightScopedKey(id, label, s));
+        };
+        field('scoped-list').onclick = event => {
+            const button = event.target.closest('.st-kbr-revoke');
+            if (!button || !window.confirm('确定撤销此子密钥？所有使用它的客户端将失去该密钥的访问权限。')) return;
+            return runAction(button, status, async () => {
+                const id = button.dataset.id;
+                const result = await revokeHindsightScopedKey(id, s);
+                if (result.ok && cloudKeys) {
+                    for (const key of cloudKeys) {
+                        if (String(key.id || key.key_id) === id) key.revoked_at = new Date().toISOString();
+                    }
+                }
+                return result;
+            });
         };
 
         const entryForm = field('entry-form');
@@ -1698,7 +2012,15 @@
             runtime.chatRevision++;
             runtime.lastDebug = { time: '', kbId: '' };
             runtime.stats.lastInfo = '尚未触发';
+            const current = getSTContext();
+            const settings = getSettings();
+            const key = getCurrentChatKey(current);
+            const pending = pendingMetadata.get(key);
+            if (pending && pending === settings.chatKbBindings?.[key]) setChatBoundKbId(pending, current, settings);
             refreshStatusUI();
+            if (typeof window !== 'undefined' && key && shouldProvision(current, settings)) {
+                void autoProvision(current, settings);
+            }
         });
         const clearEvents = [eventTypes.GENERATION_ENDED, eventTypes.GENERATION_STOPPED].filter(Boolean);
         for (const ev of clearEvents) {
@@ -1734,10 +2056,17 @@
         normalizeKbId,
         validateKbId,
         ensureKbInCatalog,
+        generateAutoKbId,
+        provisionScopedKbForChat,
         getCurrentChatKey,
         getChatBoundKbId,
         setChatBoundKbId,
         getEffectiveKbId,
+        resolveHindsightDataAuth,
+        createHindsightScopedKey,
+        listHindsightScopedKeys,
+        revokeHindsightScopedKey,
+        rotateHindsightScopedKey,
         requestHindsight,
         postHindsight,
         listHindsightBanks,
