@@ -57,6 +57,21 @@
     margin-top: 6px;
 }
 
+.st-kbr-settings .st-kbr-actions button {
+    width: auto;
+    white-space: normal;
+}
+
+#st-kbr-binding, #st-kbr-local-title, #st-kbr-feedback {
+    overflow-wrap: anywhere;
+}
+
+#st-kbr-feedback:not(:empty), #st-kbr-create-form, #st-kbr-entry-form {
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(127, 127, 127, 0.22);
+}
+
 .st-kbr-settings .st-kbr-kb-list {
     max-height: 220px;
     overflow-y: auto;

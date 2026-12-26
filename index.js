@@ -4,7 +4,8 @@
 
     const MODULE_NAME = 'st_kb_research';
     const EXT_PROMPT_KEY = 'st_kb_research_context';
-    const LOCAL_KB_STORAGE_KEY = 'st_kb_research_local_kb_v1';
+    const LOCAL_KB_STORAGE_KEY = 'st_kb_research_local_kb_v2';
+    const LEGACY_KB_KEY = 'st_kb_research_local_kb_v1';
 
     const DEFAULT_SETTINGS = {
         enabled: true,
@@ -30,6 +31,8 @@
         kbBackend: 'hindsight_first',
         hindsightUrl: '',
         hindsightBankId: 'st_web_kb',
+        kbCatalog: [],
+        chatKbBindings: {},
         hindsightApiKey: '',
         hindsightUseServerProxy: false,
         autoSaveToKb: true,
@@ -56,7 +59,8 @@
 
     const runtime = {
         armedOnce: false, // 输入框旁 🔍 按钮：点亮后仅对下一轮生效
-        lastResult: null, // { query, text, source, ts } 用于 swipe/regenerate 复用
+        lastResult: null,
+        chatRevision: 0,
         stats: {
             kbHits: 0,
             webSearches: 0,
@@ -64,6 +68,7 @@
             lastInfo: '尚未触发',
         },
         lastDebug: {
+            kbId: '',
             time: '',
             userInput: '',
             judgeModel: '',
@@ -96,22 +101,21 @@
         const ctx = getSTContext();
         if (ctx && ctx.extensionSettings) {
             if (!ctx.extensionSettings[MODULE_NAME]) {
-                ctx.extensionSettings[MODULE_NAME] = { ...DEFAULT_SETTINGS };
+                ctx.extensionSettings[MODULE_NAME] = {};
             }
             const s = ctx.extensionSettings[MODULE_NAME];
             for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
-                if (typeof s[k] === 'undefined') s[k] = v;
+                if (typeof s[k] === 'undefined') s[k] = structuredClone(v);
             }
             return s;
         }
         if (!globalThis.__stKbrFallbackSettings) {
-            globalThis.__stKbrFallbackSettings = { ...DEFAULT_SETTINGS };
+            globalThis.__stKbrFallbackSettings = structuredClone(DEFAULT_SETTINGS);
         }
         return globalThis.__stKbrFallbackSettings;
     }
 
-    function saveSettings() {
-        const ctx = getSTContext();
+    function saveSettings(ctx = getSTContext()) {
         try {
             if (ctx && typeof ctx.saveSettingsDebounced === 'function') {
                 ctx.saveSettingsDebounced();
@@ -284,41 +288,117 @@
         return [...tokens];
     }
 
-    function loadLocalKb() {
-        try {
-            if (typeof localStorage !== 'undefined') {
-                const raw = localStorage.getItem(LOCAL_KB_STORAGE_KEY);
-                if (raw) {
-                    const parsed = JSON.parse(raw);
-                    if (Array.isArray(parsed)) return parsed;
-                }
-            }
-        } catch {
-            // ignore
-        }
-        if (!Array.isArray(globalThis.__stKbrMemoryKb)) {
-            globalThis.__stKbrMemoryKb = [];
-        }
-        return globalThis.__stKbrMemoryKb;
+    function normalizeKbId(raw) {
+        return typeof raw === 'string' ? raw.trim() : '';
     }
 
-    function saveLocalKb(entries) {
-        globalThis.__stKbrMemoryKb = entries;
+    function validateKbId(raw) {
+        const id = normalizeKbId(raw);
+        const ok = /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+        return { ok, id, message: ok ? '' : '知识库 ID 须为 1–64 位，仅支持英文字母、数字、下划线和连字符，其他字符可能导致 Hindsight Cloud 返回 404。' };
+    }
+
+    function defaultKbId(s) {
+        return normalizeKbId(s.hindsightBankId) || 'st_web_kb';
+    }
+
+    function ensureKbInCatalog(kbId, meta = {}, settings = getSettings()) {
+        const id = normalizeKbId(kbId);
+        if (!id) return;
+        const catalog = settings.kbCatalog || [];
+        const existing = catalog.find(item => item.id === id);
+        const name = String(meta.name || '').trim() || existing?.name || '';
+        const source = meta.source || existing?.source;
+        if (existing && existing.name === name && existing.source === source) return existing;
+        const item = { id, name, createdAt: existing?.createdAt ?? meta.createdAt ?? Date.now() };
+        if (source) item.source = source;
+        settings.kbCatalog = existing ? catalog.map(entry => entry === existing ? item : entry) : [...catalog, item];
+        return item;
+    }
+
+    function getCurrentChatKey(ctx = getSTContext()) {
+        return String(ctx?.getCurrentChatId?.() || ctx?.chatId || '');
+    }
+
+    function getChatBoundKbId(ctx = getSTContext(), settings = getSettings()) {
+        const native = ctx?.chatMetadata?.[MODULE_NAME]?.boundKbId;
+        const key = getCurrentChatKey(ctx);
+        return normalizeKbId(native ?? (key && settings.chatKbBindings?.[key]));
+    }
+
+    function getEffectiveKbId(settings = getSettings(), ctx = getSTContext()) {
+        return getChatBoundKbId(ctx, settings) || defaultKbId(settings);
+    }
+
+    function setChatBoundKbId(kbId, ctx = getSTContext(), settings = getSettings()) {
+        const id = normalizeKbId(kbId);
+        const key = getCurrentChatKey(ctx);
+        if (!key && !ctx?.chatMetadata) return false;
+        ensureKbInCatalog(defaultKbId(settings), {}, settings);
+        ensureKbInCatalog(id, {}, settings);
+        if (key) {
+            const bindings = { ...settings.chatKbBindings, [key]: id };
+            if (!id) delete bindings[key];
+            settings.chatKbBindings = bindings;
+        }
+        if (ctx.chatMetadata) {
+            ctx.chatMetadata[MODULE_NAME] = { ...ctx.chatMetadata[MODULE_NAME], boundKbId: id };
+            const save = ctx.saveMetadata || ctx.saveMetadataDebounced;
+            const warn = () => notify('warning', '对话元数据保存失败，已尝试通过扩展设置保存绑定。');
+            try {
+                Promise.resolve(save?.call(ctx)).catch(warn);
+            } catch { warn(); }
+        }
+        runtime.lastResult = null;
+        saveSettings(ctx);
+        return true;
+    }
+
+    let memoryBuckets = Object.create(null);
+
+    function readBuckets() {
         try {
-            if (typeof localStorage !== 'undefined') {
-                localStorage.setItem(LOCAL_KB_STORAGE_KEY, JSON.stringify(entries));
+            if (typeof localStorage === 'undefined') return memoryBuckets;
+            const raw = localStorage.getItem(LOCAL_KB_STORAGE_KEY);
+            if (raw != null) return JSON.parse(raw);
+            const legacy = JSON.parse(localStorage.getItem(LEGACY_KB_KEY) || 'null');
+            if (Array.isArray(legacy) && legacy.length) {
+                const buckets = { [defaultKbId(getSettings())]: legacy };
+                writeBuckets(buckets);
+                return buckets;
             }
+            return {};
         } catch {
-            // ignore
+            return memoryBuckets;
         }
     }
 
-    function upsertLocalKb(topic, summary, keywords = []) {
+    function writeBuckets(buckets) {
+        memoryBuckets = buckets;
+        try {
+            if (typeof localStorage !== 'undefined') {
+                localStorage.setItem(LOCAL_KB_STORAGE_KEY, JSON.stringify(buckets));
+            }
+        } catch {
+            notify('warning', '本地知识库写入失败，请检查浏览器存储空间。');
+        }
+    }
+
+    function loadLocalKb(kbId = getEffectiveKbId()) {
+        const entries = readBuckets()[kbId];
+        return Array.isArray(entries) ? entries : [];
+    }
+
+    function saveLocalKb(entries, kbId = getEffectiveKbId()) {
+        writeBuckets({ ...readBuckets(), [kbId]: entries });
+    }
+
+    function upsertLocalKb(topic, summary, keywords = [], kbId = getEffectiveKbId()) {
         const cleanTopic = String(topic || '').trim().slice(0, 80);
         const cleanSummary = String(summary || '').trim();
         if (!cleanTopic || !cleanSummary) return null;
 
-        const list = loadLocalKb();
+        const list = loadLocalKb(kbId);
         const now = Date.now();
         const kwSet = new Set([cleanTopic, ...keywords, ...tokenizeQuery(cleanTopic)].filter((k) => k && k.length >= 2));
 
@@ -338,13 +418,13 @@
         }
         // 上限 500 条防止撑爆存储
         if (list.length > 500) list.length = 500;
-        saveLocalKb(list);
+        saveLocalKb(list, kbId);
         runtime.stats.savedEntries++;
         return record;
     }
 
-    function queryLocalKb(query, ttlDays = 30, maxChars = 600) {
-        const list = loadLocalKb();
+    function queryLocalKb(query, ttlDays = 30, maxChars = 600, kbId = getEffectiveKbId()) {
+        const list = loadLocalKb(kbId);
         if (!list.length) return null;
         const q = String(query || '').trim().toLowerCase();
         if (!q) return null;
@@ -413,8 +493,9 @@
         return base;
     }
 
-    async function postHindsight(endpoint, payloadObj, settings, fetchImpl = fetch) {
+    async function requestHindsight(method, endpoint, payloadObj, settings, fetchImpl = fetch) {
         const apiKey = String(settings.hindsightApiKey || '').trim();
+        const body = ['GET', 'HEAD'].includes(method) ? undefined : payloadObj;
         if (settings.hindsightUseServerProxy) {
             const ctx = getSTContext();
             const headers = typeof ctx?.getRequestHeaders === 'function'
@@ -423,22 +504,87 @@
             return fetchImpl('/api/plugins/st-kb-research-proxy/hindsight', {
                 method: 'POST',
                 headers,
-                body: JSON.stringify({ url: endpoint, apiKey, body: payloadObj }),
+                body: JSON.stringify({ url: endpoint, apiKey, method, body }),
             });
         }
         const headers = { 'Content-Type': 'application/json' };
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
         return fetchImpl(endpoint, {
-            method: 'POST',
+            method,
             headers,
-            body: JSON.stringify(payloadObj),
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         });
     }
 
-    async function queryHindsight(query, settings, fetchImpl = fetch) {
+    function postHindsight(endpoint, payloadObj, settings, fetchImpl) {
+        return requestHindsight('POST', endpoint, payloadObj, settings, fetchImpl);
+    }
+
+    function isLegacyProxy(resp, settings) {
+        return settings.hindsightUseServerProxy && resp.headers?.get?.('x-st-kbr-proxy') === '1'
+            && !resp.headers.get('x-st-kbr-method');
+    }
+
+    function bankFailure(settings, status) {
+        const needsProxyUpdate = settings.hindsightUseServerProxy && [400, 404, 405, 501, 502, undefined].includes(status);
+        const message = status ? `Hindsight 请求失败 (HTTP ${status})` : '未收到有效的 Hindsight 响应';
+        return needsProxyUpdate
+            ? { ok: false, needsProxyUpdate: true, message: message + '，请同步更新 server-plugin/index.js 并重启酒馆。' }
+            : { ok: false, message };
+    }
+
+    async function listHindsightBanks(settings, fetchImpl = fetch) {
+        const base = normalizeHindsightUrl(settings.hindsightUrl);
+        if (!base) return { ok: false, message: '请先填写 Hindsight 地址' };
+        try {
+            const resp = await requestHindsight('GET', base + '/v1/default/banks', undefined, settings, fetchImpl);
+            if (isLegacyProxy(resp, settings)) return bankFailure(settings);
+            if (!resp.ok) return bankFailure(settings, resp.status);
+            const data = await resp.json();
+            const items = [data?.banks, data?.items, data].find(Array.isArray);
+            if (!items) return bankFailure(settings);
+            const banks = [];
+            for (const item of items) {
+                const id = normalizeKbId(item?.bank_id || item?.id);
+                if (!id) continue;
+                const name = String(item.name || '').trim();
+                banks.push({ id, name });
+                ensureKbInCatalog(id, { name, source: 'hindsight' }, settings);
+            }
+            saveSettings();
+            return { ok: true, banks, message: `已同步 ${banks.length} 个 Hindsight Bank` };
+        } catch {
+            return bankFailure(settings);
+        }
+    }
+
+    async function createHindsightBank(bankId, displayName, settings, fetchImpl = fetch) {
+        const { ok, id, message } = validateKbId(bankId);
+        if (!ok) return { ok, message };
+        const base = normalizeHindsightUrl(settings.hindsightUrl);
+        if (!base) return { ok: false, message: '请先填写 Hindsight 地址' };
+        const endpoint = base + '/v1/default/banks';
+        const name = String(displayName || '').trim() || id;
+        try {
+            let resp = await requestHindsight('PUT', endpoint + '/' + encodeURIComponent(id), { name }, settings, fetchImpl);
+            if ([404, 405].includes(resp.status)) {
+                resp = await postHindsight(endpoint, { bank_id: id, name }, settings, fetchImpl);
+            } else if (isLegacyProxy(resp, settings)) {
+                return bankFailure(settings);
+            }
+            if (!resp.ok) return bankFailure(settings, resp.status);
+            ensureKbInCatalog(id, { name, source: 'hindsight' }, settings);
+            saveSettings();
+            return { ok: true, message: `已创建 Hindsight Bank：${id}` };
+        } catch {
+            return bankFailure(settings);
+        }
+    }
+
+    async function queryHindsight(query, settings, fetchImpl = fetch, kbId = getEffectiveKbId(settings)) {
         const base = normalizeHindsightUrl(settings.hindsightUrl);
         if (!base) return null;
-        const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
+        const bankId = encodeURIComponent(kbId);
         const endpoint = `${base}/v1/default/banks/${bankId}/memories/recall`;
 
         try {
@@ -461,10 +607,10 @@
         }
     }
 
-    async function retainToHindsight(topic, summary, settings, fetchImpl = fetch) {
+    async function retainToHindsight(topic, summary, settings, fetchImpl = fetch, kbId = getEffectiveKbId(settings)) {
         const base = normalizeHindsightUrl(settings.hindsightUrl);
         if (!base || !summary) return false;
-        const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
+        const bankId = encodeURIComponent(kbId);
         const payloadObj = {
             items: [
                 {
@@ -492,10 +638,10 @@
         return false;
     }
 
-    async function testHindsightConnection(settings, fetchImpl = fetch) {
+    async function testHindsightConnection(settings, fetchImpl = fetch, kbId = getEffectiveKbId(settings)) {
         const base = normalizeHindsightUrl(settings.hindsightUrl);
         if (!base) return { ok: false, message: '请先填写 Hindsight 地址（Cloud 填 https://api.hindsight.vectorize.io）' };
-        const bankId = encodeURIComponent(String(settings.hindsightBankId || 'st_web_kb').trim() || 'st_web_kb');
+        const bankId = encodeURIComponent(kbId);
         const endpoint = `${base}/v1/default/banks/${bankId}/memories/recall`;
         try {
             const resp = await postHindsight(endpoint, { query: 'ping', budget: 'low', max_tokens: 64 }, settings, fetchImpl);
@@ -711,7 +857,7 @@
         return { needSearch: true, query: last.slice(0, 60), purpose: '' };
     }
 
-    async function judgeSearchWithLiteAi(userQuery, priorTurns, charHint, settings, fetchImpl = fetch) {
+    async function judgeSearchWithLiteAi(userQuery, priorTurns, charHint, settings, fetchImpl = fetch, debug = runtime.lastDebug) {
         const base = normalizeBaseUrl(settings.judgeBaseUrl || settings.llmBaseUrl);
         const key = String(settings.judgeApiKey || settings.llmApiKey || '').trim();
         const model = String(settings.judgeModel || settings.llmModel || '').trim();
@@ -775,20 +921,20 @@
                 }),
             });
             if (!resp.ok) {
-                runtime.lastDebug.judgeModel = model;
-                runtime.lastDebug.judgeRaw = `[HTTP ${resp.status}]`;
-                runtime.lastDebug.judgeParsed = '请求失败';
+                debug.judgeModel = model;
+                debug.judgeRaw = `[HTTP ${resp.status}]`;
+                debug.judgeParsed = '请求失败';
                 return { needSearch: false, query: '', purpose: '', skippedReason: `HTTP ${resp.status}` };
             }
             const data = await resp.json();
             const rawReply = String(data?.choices?.[0]?.message?.content || '');
             const reasoningReply = String(data?.choices?.[0]?.message?.reasoning_content || '');
-            runtime.lastDebug.judgeModel = model;
-            runtime.lastDebug.judgeRaw = reasoningReply
+            debug.judgeModel = model;
+            debug.judgeRaw = reasoningReply
                 ? `[reasoning_content]\n${reasoningReply}\n\n[content]\n${rawReply}`
                 : rawReply;
             const parsed = parseJudgeJson(rawReply);
-            runtime.lastDebug.judgeParsed = parsed
+            debug.judgeParsed = parsed
                 ? JSON.stringify(parsed)
                 : '解析为空（跳过）';
             if (!parsed || !parsed.needSearch) {
@@ -796,15 +942,15 @@
             }
             return parsed;
         } catch (e) {
-            runtime.lastDebug.judgeModel = model;
-            runtime.lastDebug.judgeRaw = `[异常] ${e?.message || e}`;
-            runtime.lastDebug.judgeParsed = '判定请求异常';
+            debug.judgeModel = model;
+            debug.judgeRaw = `[异常] ${e?.message || e}`;
+            debug.judgeParsed = '判定请求异常';
             console.warn('[ST KB Research] 轻量 AI 判定失败，本次跳过:', e);
             return { needSearch: false, query: '', purpose: '', skippedReason: '判定请求异常' };
         }
     }
 
-    async function distillRawSearchResult(query, purpose, rawResult, charHint, settings, fetchImpl = fetch) {
+    async function distillRawSearchResult(query, purpose, rawResult, charHint, settings, fetchImpl = fetch, debug = runtime.lastDebug) {
         const cleaned = stripUrlsAndCitations(rawResult, settings.maxInjectChars);
         if (!cleaned || NO_INFO_RESULT_RE.test(cleaned)) return '';
         if (!settings.distillSearchResults || settings.searchProvider === 'llm') return cleaned;
@@ -843,7 +989,7 @@
             if (!resp.ok) return cleaned;
             const data = await resp.json();
             const rawOut = String(data?.choices?.[0]?.message?.content || '');
-            runtime.lastDebug.distillRaw = rawOut;
+            debug.distillRaw = rawOut;
             const out = rawOut
                 .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
                 .trim();
@@ -867,25 +1013,27 @@
         return { query: raw.slice(0, 180), explicitWeb: false, explicitNo };
     }
 
-    async function lookupKb(query, s, fetchImpl) {
+    async function lookupKb(query, s, fetchImpl, kbId = getEffectiveKbId(s)) {
         if (s.kbBackend === 'hindsight_first' && s.hindsightUrl && s.hindsightUrl.trim()) {
-            const hsText = await queryHindsight(query, s, fetchImpl);
+            const hsText = await queryHindsight(query, s, fetchImpl, kbId);
             if (hsText) return { text: hsText, source: 'Hindsight 知识库' };
         }
-        const localText = queryLocalKb(query, s.kbTtlDays, s.maxInjectChars);
+        const localText = queryLocalKb(query, s.kbTtlDays, s.maxInjectChars, kbId);
         if (localText) return { text: localText, source: '本地知识库' };
         return null;
     }
 
-    async function resolveResearchForMessage(userText, { charHint = '', priorTurns = [], prevAiTail = '', armed = false, settings, fetchImpl = fetch } = {}) {
+    async function resolveResearchForMessage(userText, { charHint = '', priorTurns = [], prevAiTail = '', armed = false, settings, fetchImpl = fetch, kbId } = {}) {
         const s = settings || getSettings();
+        kbId = normalizeKbId(kbId) || getEffectiveKbId(s);
         if (!s.enabled) return null;
 
         const { query, explicitWeb, explicitNo } = extractQueryFromUserMessage(userText);
         if (!query || explicitNo) return null;
 
         // 重置本次调试快照
-        runtime.lastDebug = {
+        const debug = runtime.lastDebug = {
+            kbId,
             time: new Date().toLocaleTimeString(),
             userInput: query.slice(0, 200),
             judgeModel: '',
@@ -905,11 +1053,11 @@
         }
 
         // 第 1 步：先用原话查知识库（0 主模型 token，不重复搜）
-        const directHit = await lookupKb(query, s, fetchImpl);
+        const directHit = await lookupKb(query, s, fetchImpl, kbId);
         if (directHit) {
             runtime.stats.kbHits++;
             runtime.stats.lastInfo = `命中${directHit.source}（${directHit.text.length} 字 · 0 搜索消耗）`;
-            runtime.lastDebug.injectedText = directHit.text;
+            debug.injectedText = directHit.text;
             return { query, text: directHit.text, source: directHit.source };
         }
 
@@ -921,7 +1069,7 @@
         if (!allowWeb && s.autoSearch) {
             if (s.autoSearchPolicy === 'ai_lite') {
                 const turnsForJudge = (Array.isArray(priorTurns) && priorTurns.length) ? priorTurns : prevAiTail;
-                const judged = await judgeSearchWithLiteAi(query, turnsForJudge, s.includeCharHint ? charHint : '', s, fetchImpl);
+                const judged = await judgeSearchWithLiteAi(query, turnsForJudge, s.includeCharHint ? charHint : '', s, fetchImpl, debug);
                 if (!judged.needSearch || !judged.query) {
                     runtime.stats.lastInfo = `轻量 AI 判定跳过（${judged.skippedReason || '无需联网'}）`;
                     return null;
@@ -932,11 +1080,11 @@
 
                 // 用 AI 提炼出的精准词再查一次知识库，命中即省下联网！
                 if (finalQuery !== query) {
-                    const refinedHit = await lookupKb(finalQuery, s, fetchImpl);
+                    const refinedHit = await lookupKb(finalQuery, s, fetchImpl, kbId);
                     if (refinedHit) {
                         runtime.stats.kbHits++;
                         runtime.stats.lastInfo = `精准词「${finalQuery}」命中${refinedHit.source}（0 联网）`;
-                        runtime.lastDebug.injectedText = refinedHit.text;
+                        debug.injectedText = refinedHit.text;
                         return { query: finalQuery, text: refinedHit.text, source: refinedHit.source };
                     }
                 }
@@ -949,17 +1097,17 @@
 
         if (!allowWeb) return null;
 
-        runtime.lastDebug.searchQuery = finalQuery;
+        debug.searchQuery = finalQuery;
         const rawWebText = await runWebSearch(finalQuery, s.includeCharHint ? charHint : '', s, fetchImpl);
-        runtime.lastDebug.searchRaw = rawWebText || '';
+        debug.searchRaw = rawWebText || '';
         if (!rawWebText) return null;
 
-        const webText = await distillRawSearchResult(finalQuery, searchPurpose, rawWebText, s.includeCharHint ? charHint : '', s, fetchImpl);
+        const webText = await distillRawSearchResult(finalQuery, searchPurpose, rawWebText, s.includeCharHint ? charHint : '', s, fetchImpl, debug);
         if (!webText) {
             runtime.stats.lastInfo = `搜索结果与「${finalQuery.slice(0, 20)}」无关，已自动丢弃（不注入不入库）`;
             return null;
         }
-        runtime.lastDebug.injectedText = webText;
+        debug.injectedText = webText;
 
         runtime.stats.webSearches++;
         runtime.stats.lastInfo = `联网「${finalQuery.slice(0, 24)}」（${webText.length} 字）并已沉淀`;
@@ -967,9 +1115,9 @@
         // 第 3 步：自动沉淀入库，下次直接秒命中
         if (s.autoSaveToKb) {
             const topic = finalQuery.slice(0, 48);
-            upsertLocalKb(topic, webText, tokenizeQuery(finalQuery));
+            upsertLocalKb(topic, webText, tokenizeQuery(finalQuery), kbId);
             if (s.kbBackend === 'hindsight_first' && s.hindsightUrl && s.hindsightUrl.trim()) {
-                retainToHindsight(topic, webText, s, fetchImpl).catch(() => {});
+                retainToHindsight(topic, webText, s, fetchImpl, kbId).catch(() => {});
             }
         }
 
@@ -1010,7 +1158,12 @@
         if (type === 'quiet') return;
 
         // regenerate / swipe 复用 3 分钟内的内存结果，不重复搜索
-        if ((type === 'regenerate' || type === 'swipe') && runtime.lastResult && Date.now() - runtime.lastResult.ts < 180000) {
+        const kbId = getEffectiveKbId(s, ctx);
+        const chatKey = getCurrentChatKey(ctx);
+        const revision = runtime.chatRevision;
+        const isCurrent = () => revision === runtime.chatRevision && chatKey === getCurrentChatKey() && kbId === getEffectiveKbId();
+        if ((type === 'regenerate' || type === 'swipe') && runtime.lastResult?.kbId === kbId
+            && runtime.lastResult.chatKey === chatKey && Date.now() - runtime.lastResult.ts < 180000) {
             setHiddenPrompt(ctx, buildHiddenInjectionBlock(runtime.lastResult.text));
             return;
         }
@@ -1031,6 +1184,7 @@
 
         const latestUser = await cleanFloorProse(latestUserRaw, { isUser: true, depth: 0 });
         const priorTurns = await collectRecentCleanTurns(list, latestUserIdx, s.judgeContextFloors);
+        if (!isCurrent()) return;
 
         const armed = runtime.armedOnce;
         runtime.armedOnce = false;
@@ -1038,9 +1192,10 @@
 
         const charHint = String(ctx.name2 || '').trim();
         try {
-            const res = await resolveResearchForMessage(latestUser, { charHint, priorTurns, armed, settings: s });
+            const res = await resolveResearchForMessage(latestUser, { charHint, priorTurns, armed, settings: s, kbId });
+            if (!isCurrent()) return;
             if (res && res.text) {
-                runtime.lastResult = { ...res, ts: Date.now() };
+                runtime.lastResult = { ...res, kbId, chatKey, ts: Date.now() };
                 setHiddenPrompt(ctx, buildHiddenInjectionBlock(res.text));
                 if (s.showToast) {
                     notify('info', `${res.source}：已无楼层注入 ${res.text.length} 字纯净背景`);
@@ -1092,8 +1247,7 @@
         syncChatToggleBtn();
     }
 
-    function renderKbListHtml() {
-        const list = loadLocalKb();
+    function renderKbListHtml(list) {
         if (!list.length) {
             return '<div class="st-kbr-hint">暂无本地沉淀词条。联网查过一次后会自动保存在这里。</div>';
         }
@@ -1116,18 +1270,60 @@
             .replace(/"/g, '&quot;');
     }
 
+    // 暂存未提交的词条，防止切换对话或知识库时误存到另一库。
+    const entryDrafts = new Map();
+    let draftKey;
+
+    function switchEntryDraft(id) {
+        const form = document.getElementById('st-kbr-entry-form');
+        const key = JSON.stringify([getCurrentChatKey(), id]);
+        if (!form || draftKey === key) return;
+        const topic = document.getElementById('st-kbr-topic');
+        const summary = document.getElementById('st-kbr-summary');
+        if (draftKey && (topic.value || summary.value)) {
+            entryDrafts.set(draftKey, { topic: topic.value, summary: summary.value });
+        }
+        draftKey = key;
+        const draft = entryDrafts.get(key);
+        entryDrafts.delete(key);
+        topic.value = draft?.topic || '';
+        summary.value = draft?.summary || '';
+        form.hidden = !draft;
+    }
+
     function refreshStatusUI() {
         if (typeof document === 'undefined') return;
+        const s = getSettings();
+        const bound = getChatBoundKbId(getSTContext(), s);
+        const fallback = defaultKbId(s);
+        const id = bound || fallback;
+        switchEntryDraft(id);
+        const previous = s.kbCatalog;
+        ensureKbInCatalog(fallback, {}, s);
+        ensureKbInCatalog(bound, {}, s);
+        if (previous !== s.kbCatalog) saveSettings();
+        const select = document.getElementById('st-kbr-chat-kb-select');
+        if (select) {
+            select.replaceChildren(new Option(`（跟随全局默认：${fallback}）`, ''));
+            for (const item of s.kbCatalog) {
+                const label = item.name && item.name !== item.id ? `${item.name} (${item.id})` : item.id;
+                select.add(new Option(label, item.id));
+            }
+            select.value = bound;
+            document.getElementById('st-kbr-binding').textContent = (bound ? '当前对话独立绑定：' : '跟随全局默认：') + id;
+            document.getElementById('st-kbr-local-title').textContent = '当前知识库 · 本地词条：' + id;
+            document.getElementById('st-kbr-unbind').disabled = !bound;
+        }
+        const list = loadLocalKb(id);
         const box = document.getElementById('st-kbr-stats-box');
         if (box) {
-            const count = loadLocalKb().length;
             box.innerHTML = [
-                `本地知识库词条：${count} 条 ｜ 知识库命中：${runtime.stats.kbHits} 次 ｜ 联网搜索：${runtime.stats.webSearches} 次`,
+                `当前知识库 ${escapeHtml(id)}：本地 ${list.length} 条 ｜ 全部知识库命中：${runtime.stats.kbHits} 次 ｜ 联网搜索：${runtime.stats.webSearches} 次`,
                 `最近状态：${escapeHtml(runtime.stats.lastInfo)}`,
             ].join('<br>');
         }
         const kbEl = document.getElementById('st-kbr-kb-list');
-        if (kbEl) kbEl.innerHTML = renderKbListHtml();
+        if (kbEl) kbEl.innerHTML = renderKbListHtml(list);
         const dbgEl = document.getElementById('st-kbr-debug-body');
         if (dbgEl) {
             const d = runtime.lastDebug;
@@ -1135,6 +1331,7 @@
                 dbgEl.innerHTML = '<div class="st-kbr-hint">尚无运行记录。发一条消息后这里会显示判定模型与搜索源的完整原始回复。</div>';
             } else {
                 const blocks = [
+                    `<div>本轮知识库：${escapeHtml(d.kbId)}</div>`,
                     `<div class="st-kbr-hint">时间：${escapeHtml(d.time)} ｜ 判定模型：${escapeHtml(d.judgeModel || '未调用')} ｜ 搜索源：${escapeHtml(d.searchProvider || '-')}</div>`,
                     `<div class="st-kbr-debug-label">1. 判定模型原始回复</div><pre class="st-kbr-debug-pre">${escapeHtml(d.judgeRaw || '（本轮未调用判定模型）')}</pre>`,
                     `<div class="st-kbr-debug-label">2. 判定解析结果</div><pre class="st-kbr-debug-pre">${escapeHtml(d.judgeParsed || '（无）')}</pre>`,
@@ -1205,6 +1402,27 @@
                     <div class="st-kbr-hint">所有结果自动剥离网址、域名与引用角标，以 depth 0 临时隐藏块注入，绝不生成额外楼层、不破坏前缀缓存。</div>
 
                     <div class="st-kbr-section">知识库沉淀（避免重复搜索）</div>
+                    <div class="st-kbr-box">
+                        <label class="st-kbr-field">当前对话绑定知识库
+                            <select id="st-kbr-chat-kb-select" class="text_pole"></select>
+                        </label>
+                        <strong id="st-kbr-binding" aria-live="polite"></strong>
+                        <div class="st-kbr-actions">
+                            <button type="button" class="menu_button" id="st-kbr-new">＋ 新建知识库并绑定</button>
+                            <button type="button" class="menu_button" id="st-kbr-sync">🔄 同步 Hindsight 列表</button>
+                            <button type="button" class="menu_button" id="st-kbr-unbind">解绑（跟随默认）</button>
+                        </div>
+                        <div id="st-kbr-create-form" hidden>
+                            <label class="st-kbr-field">新知识库 ID（英文、数字、_、-，最多 64 位）<input id="st-kbr-new-id" class="text_pole" placeholder="konosuba_kb"></label>
+                            <label class="st-kbr-field">备注名（可选）<input id="st-kbr-new-name" class="text_pole" placeholder="美好世界"></label>
+                            <label class="st-kbr-check"><input id="st-kbr-new-cloud" type="checkbox">同时在 Hindsight 云端创建该 Bank</label>
+                            <div class="st-kbr-actions">
+                                <button type="button" class="menu_button" id="st-kbr-create">创建并绑定到当前对话</button>
+                                <button type="button" class="menu_button" id="st-kbr-cancel">取消</button>
+                            </div>
+                        </div>
+                        <div id="st-kbr-feedback" role="status"></div>
+                    </div>
                     <div class="st-kbr-row">
                         <span>知识库后端</span>
                         <select id="st-kbr-kb-backend" class="text_pole">
@@ -1213,7 +1431,7 @@
                         </select>
                     </div>
                     <label class="st-kbr-field"><span>Hindsight 地址（Cloud 填 https://api.hindsight.vectorize.io）</span><input id="st-kbr-hs-url" class="text_pole" type="text" placeholder="https://api.hindsight.vectorize.io 或留空用本地库"></label>
-                    <label class="st-kbr-field"><span>Hindsight Bank ID（建议英文/数字/下划线）</span><input id="st-kbr-hs-bank" class="text_pole" type="text" placeholder="如 konosuba_kb"></label>
+                    <label class="st-kbr-field"><span>全局默认知识库 / Bank ID（未单独绑定对话时使用）</span><input id="st-kbr-hs-bank" class="text_pole" type="text" placeholder="如 konosuba_kb"></label>
                     <label class="st-kbr-field"><span>Hindsight API Key（Cloud 填 hsk_ 开头密钥）</span><input id="st-kbr-hs-key" class="text_pole" type="password"></label>
                     <label class="st-kbr-check"><input id="st-kbr-hs-proxy" type="checkbox"><span>通过酒馆服务端代理转发 Hindsight（解决官方 Cloud 浏览器 CORS 拦截，需安装仓库内 server-plugin）</span></label>
                     <div class="st-kbr-actions">
@@ -1250,9 +1468,18 @@
                         </div>
                         <div id="st-kbr-debug-body" style="margin-top:6px"></div>
                     </details>
+                    <div id="st-kbr-local-title" class="st-kbr-section"></div>
                     <div class="st-kbr-actions">
                         <button id="st-kbr-add-btn" type="button" class="menu_button">手动添一条知识</button>
                         <button id="st-kbr-clear-btn" type="button" class="menu_button">清空本地库</button>
+                    </div>
+                    <div id="st-kbr-entry-form" hidden>
+                        <label class="st-kbr-field">主题<input id="st-kbr-topic" class="text_pole" maxlength="80"></label>
+                        <label class="st-kbr-field">背景设定<textarea id="st-kbr-summary" class="text_pole" rows="4"></textarea></label>
+                        <div class="st-kbr-actions">
+                            <button type="button" class="menu_button" id="st-kbr-entry-save">保存词条</button>
+                            <button type="button" class="menu_button" id="st-kbr-entry-cancel">取消</button>
+                        </div>
                     </div>
                     <div id="st-kbr-kb-list" class="st-kbr-kb-list"></div>
                 </div>
@@ -1313,7 +1540,18 @@
         bindInput('st-kbr-max-chars', 'maxInjectChars', (v) => Math.max(150, Math.min(2000, Number(v) || 600)));
         bindInput('st-kbr-kb-backend', 'kbBackend');
         bindInput('st-kbr-hs-url', 'hindsightUrl', (v) => v.trim());
-        bindInput('st-kbr-hs-bank', 'hindsightBankId', (v) => v.trim() || 'st_web_kb');
+        const field = key => document.getElementById('st-kbr-' + key);
+        const bank = field('hs-bank');
+        bank.value = defaultKbId(s);
+        bank.addEventListener('change', () => {
+            const result = validateKbId(bank.value.trim() || 'st_web_kb');
+            if (result.ok) {
+                s.hindsightBankId = result.id;
+                saveSettings();
+                refreshStatusUI();
+            } else notify('warning', result.message);
+            bank.value = defaultKbId(s);
+        });
         bindInput('st-kbr-hs-key', 'hindsightApiKey', (v) => v.trim());
         bindInput('st-kbr-provider', 'searchProvider', null, toggleProviderBox);
         bindInput('st-kbr-llm-url', 'llmBaseUrl', (v) => v.trim());
@@ -1354,23 +1592,86 @@
             });
         }
 
-        const addBtn = document.getElementById('st-kbr-add-btn');
-        if (addBtn) {
-            addBtn.addEventListener('click', () => {
-                const topic = window.prompt('输入主题/词条名（如：红魔之里）：');
-                if (!topic || !topic.trim()) return;
-                const summary = window.prompt('输入纯净背景设定内容：');
-                if (!summary || !summary.trim()) return;
-                upsertLocalKb(topic.trim(), stripUrlsAndCitations(summary, s.maxInjectChars));
+        const feedback = field('feedback');
+        const form = field('create-form');
+        const bind = id => {
+            feedback.textContent = setChatBoundKbId(id) ? '' : '请先打开对话。';
+            refreshStatusUI();
+        };
+        field('chat-kb-select').onchange = event => bind(event.target.value);
+        field('unbind').onclick = () => bind('');
+        field('new').onclick = () => {
+            form.hidden = false;
+            feedback.textContent = '';
+            field('new-cloud').checked = Boolean(s.hindsightUrl.trim());
+            field('new-id').focus();
+        };
+        field('cancel').onclick = () => {
+            form.hidden = true;
+            feedback.textContent = '';
+        };
+        field('sync').onclick = async () => {
+            field('sync').disabled = true;
+            feedback.textContent = '同步中…';
+            const result = await listHindsightBanks(s);
+            field('sync').disabled = false;
+            feedback.textContent = result.message;
+            refreshStatusUI();
+        };
+        field('create').onclick = async () => {
+            const { id, ok, message } = validateKbId(field('new-id').value);
+            if (!ok) return feedback.textContent = message;
+            if (s.kbCatalog.some(item => item.id === id)) return feedback.textContent = '此 ID 已存在，请从下拉框选择。';
+            const name = field('new-name').value.trim();
+            const key = getCurrentChatKey();
+            const revision = runtime.chatRevision;
+            if (!key && !getSTContext()?.chatMetadata) return feedback.textContent = '请先打开对话。';
+            if (field('new-cloud').checked) {
+                field('create').disabled = field('cancel').disabled = true;
+                feedback.textContent = '云端创建中…';
+                const result = await createHindsightBank(id, name, s);
+                field('create').disabled = field('cancel').disabled = false;
+                if (!result.ok) return feedback.textContent = result.message;
+            } else {
+                ensureKbInCatalog(id, { name, source: 'local' }, s);
+            }
+            form.hidden = true;
+            field('new-id').value = field('new-name').value = '';
+            if (revision !== runtime.chatRevision || key !== getCurrentChatKey()) {
+                feedback.textContent = '已创建知识库，对话已切换，请手动选择绑定。';
                 refreshStatusUI();
-            });
-        }
+                return;
+            }
+            bind(id);
+        };
+
+        const entryForm = field('entry-form');
+        field('add-btn').onclick = () => {
+            entryForm.hidden = false;
+            field('topic').focus();
+        };
+        field('entry-cancel').onclick = () => { entryForm.hidden = true; };
+        field('entry-save').onclick = () => {
+            const id = getEffectiveKbId(s);
+            const summary = stripUrlsAndCitations(field('summary').value, s.maxInjectChars);
+            const record = upsertLocalKb(field('topic').value, summary, [], id);
+            if (!record) return notify('warning', '请填写主题和背景设定。');
+            if (s.kbBackend === 'hindsight_first' && s.hindsightUrl.trim()) {
+                retainToHindsight(record.topic, summary, s, fetch, id).then(saved => {
+                    if (!saved) notify('warning', '词条已保存到本地，Hindsight 同步失败。');
+                });
+            }
+            field('topic').value = field('summary').value = '';
+            entryForm.hidden = true;
+            refreshStatusUI();
+        };
 
         const clearBtn = document.getElementById('st-kbr-clear-btn');
         if (clearBtn) {
             clearBtn.addEventListener('click', () => {
-                if (!window.confirm('确定清空插件本地知识库吗？')) return;
-                saveLocalKb([]);
+                const id = getEffectiveKbId(s);
+                if (!window.confirm(`确定清空「${id}」的本地词条吗？其他知识库和云端数据不受影响。`)) return;
+                saveLocalKb([], id);
                 refreshStatusUI();
             });
         }
@@ -1391,7 +1692,15 @@
         const ctx = getSTContext();
         if (!ctx || !ctx.eventSource || !ctx.eventTypes) return;
         const { eventSource, eventTypes } = ctx;
-        const clearEvents = [eventTypes.GENERATION_ENDED, eventTypes.GENERATION_STOPPED, eventTypes.CHAT_CHANGED].filter(Boolean);
+        if (eventTypes.CHAT_CHANGED) eventSource.on(eventTypes.CHAT_CHANGED, () => {
+            clearHiddenPrompt();
+            runtime.lastResult = null;
+            runtime.chatRevision++;
+            runtime.lastDebug = { time: '', kbId: '' };
+            runtime.stats.lastInfo = '尚未触发';
+            refreshStatusUI();
+        });
+        const clearEvents = [eventTypes.GENERATION_ENDED, eventTypes.GENERATION_STOPPED].filter(Boolean);
         for (const ev of clearEvents) {
             eventSource.on(ev, clearHiddenPrompt);
         }
@@ -1422,6 +1731,19 @@
         cleanFloorProse,
         collectRecentCleanTurns,
         tokenizeQuery,
+        normalizeKbId,
+        validateKbId,
+        ensureKbInCatalog,
+        getCurrentChatKey,
+        getChatBoundKbId,
+        setChatBoundKbId,
+        getEffectiveKbId,
+        requestHindsight,
+        postHindsight,
+        listHindsightBanks,
+        createHindsightBank,
+        lookupKb,
+        distillRawSearchResult,
         upsertLocalKb,
         queryLocalKb,
         loadLocalKb,

@@ -10,6 +10,7 @@
 const ALLOWED_HOST_RE = /^(?:api\.hindsight\.vectorize\.io|localhost|127\.0\.0\.1)$/i;
 
 const info = {
+    version: '1.8.0',
     id: 'st-kb-research-proxy',
     name: 'ST KB Research Hindsight Proxy',
     description: 'Forward Hindsight API requests server-side to bypass browser CORS restrictions.',
@@ -24,7 +25,11 @@ async function init(router) {
     router.post('/hindsight', async (req, res) => {
         res.setHeader('X-ST-KBR-Proxy', '1');
         try {
-            const { url, apiKey, body } = req.body || {};
+            const { url, apiKey, body, method = 'POST' } = req.body || {};
+            if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+                return res.status(405).json({ error: 'Unsupported method' });
+            }
+            res.setHeader('X-ST-KBR-Method', method);
             if (!url || typeof url !== 'string') {
                 return res.status(400).json({ error: 'Missing target url' });
             }
@@ -41,9 +46,10 @@ async function init(router) {
             if (apiKey) headers.Authorization = `Bearer ${String(apiKey).trim()}`;
 
             const upstream = await fetch(url, {
-                method: 'POST',
+                method,
+                redirect: 'error',
                 headers,
-                body: JSON.stringify(body || {}),
+                ...(['GET', 'HEAD'].includes(method) ? {} : { body: JSON.stringify(body || {}) }),
             });
             const text = await upstream.text();
             res.status(upstream.status);

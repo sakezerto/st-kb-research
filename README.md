@@ -31,3 +31,17 @@ https://github.com/sakezerto/st-kb-research
 2. **或者 0 规划 Token 直连**：选 `Tavily` / `DeepSeek Search` / `Serper`，只填 1 个 API Key。
 3. **对接 Hindsight（可选）**：如果你跑了 Hindsight 服务，填上地址（如 `http://127.0.0.1:8888`）和 Bank ID 即可自动优先走 Hindsight 召回与沉淀；留空则自动使用内置本地知识库。
 4. **日常使用**：想查某个设定时，点亮输入框旁的 **🔍** 再发送，或者直接发 `查：红魔之里的起源` 即可。
+
+## v1.8.0 按对话绑定知识库
+
+打开目标对话，在「知识库沉淀 → 当前对话绑定知识库」选择已有库，选择后立即生效。未绑定的对话使用全局默认 ID（初始为 `st_web_kb`）。点「解绑（跟随默认）」即可恢复跟随，原库词条会保留。绑定优先保存在聊天元数据中，扩展设置也按对话 ID 保存一份。
+
+**一键新建知识库**　点「＋ 新建知识库并绑定」，填写 ID（1–64 位英文字母、数字、下划线或连字符）和可选备注名，例如 `konosuba_kb` 和「美好世界」。填写了 Hindsight 地址时默认同时创建云端 Bank。创建失败会保留原绑定，可取消勾选后只创建本地库。点「同步 Hindsight 列表」可将已有 Bank 合并到下拉框。
+
+相同 ID 的对话共享词条，不同 ID 分开检索和保存。首次读取时，旧版本地词条迁入当时的全局默认库。手动添加只写当前库，启用「优先 Hindsight」并配置地址时还会异步同步至同名 Bank。若希望完全不上传词条，请选择「仅使用插件内置本地知识库」。删除或清空只影响当前库的本地副本。
+
+## 服务端代理更新说明
+
+使用酒馆代理时，请将仓库的 `server-plugin/index.js` 和 `server-plugin/package.json` 一并复制到 `SillyTavern/plugins/st-kb-research-proxy/`，确认 `config.yaml` 中已设置 `enableServerPlugins: true`，重启酒馆后勾选代理。旧代理只转发 POST，使用列表同步（GET）和创建（PUT）前请先更新。直连或纯本地使用无需安装代理。
+
+在仓库根目录运行 `node test.mjs` 可执行离线测试，无需 API Key。
